@@ -312,6 +312,7 @@ FOLLOW_COMFORT_DECEL_MPS2: float = 2.0   # slow down for it no harder than this
 CURB_SPOT_CHECK_AHEAD_METERS: float = 25.0     # start checking this far before the spot
 CURB_SPOT_SEARCH_METERS: float = 60.0          # look this far ahead for a free spot
 CURB_SPOT_MARGIN_METERS: float = 2.0           # free space before and after the car
+CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors left by killed runs
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)
 REMOVE_PARKED_CARS_IN_DRIVING_LANES: bool = True   # map parked cars standing in a lane are removed
 START_CLEARANCE_METERS: float = 3.0           # the AV starts at least this far from a parked car

@@ -350,7 +350,14 @@ class World:
             if "walker" in pattern:
                 return []
             return []
-        return types.SimpleNamespace(filter=pick)
+
+        class ActorList(list):                  # like carla.ActorList: iterable and filterable
+            def filter(self, pattern):
+                return pick(pattern)
+        return ActorList([a for a in self.actors if a.is_alive])
+
+    def wait_for_tick(self):
+        pass
 
     def get_actor(self, actor_id):
         return next((a for a in self.actors if a.id == actor_id and a.is_alive), None)

@@ -325,3 +325,22 @@ def test_parked_cars_in_driving_lanes_are_removed_and_nothing_is_spawned(fake_ca
     assert sim._clear_start(spawn) is spawn                  # the lane is clear now
     sim._restore_map_cars()
     assert not world.hidden                                  # shown again after the scenario
+
+
+def test_leftovers_of_killed_runs_are_cleared_at_start(fake_carla_module):
+    """CARLA keeps actors of a run that was killed; the next AV was dropped onto them
+    (a growing stack of cars at the start point).  They are cleared first."""
+    world = World()
+    for x in (0.0, 0.5, 1.0):                                     # three old AVs, stacked
+        world.actors.append(Ego(world, -2, x, 0.0))
+    sensor = Vehicle(world, -2, 0.0, 0.0, "sensor.other.collision")
+    sensor.stop = lambda: None
+    world.actors.append(sensor)
+    world.hidden = {1234}                                         # a map car a crashed run hid
+    sim = sc.CarlaSimulation()
+    sim.world = world
+    sim.client = types.SimpleNamespace(apply_batch_sync=lambda commands, _: [c.destroy() for c in commands])
+    world.env = [EnvObject(1234, 40.0, 8.0)]
+    sim._clear_leftovers()
+    assert not [a for a in world.actors if a.is_alive]
+    assert not world.hidden
