@@ -211,6 +211,7 @@ class CarlaSimulation(Simulation):
         self._referee_for: Optional[Dict[str, Any]] = None   # the intersection where it is the AV's turn
         self._turnaround: Optional[Dict[str, Any]] = None    # a three-point turn in progress (reroute)
         self._npc_blocked: Dict[int, Any] = {}               # background cars stopped before a scene obstacle
+        self._npc_obstacle_lane_changed: Dict[int, bool] = {}
         self._front_hit: Tuple[float, float, bool] = (0.0, 99.0, False)   # front sensors: (when, metres, vehicle?)
         self._offset_changes: List[Tuple[float, int]] = []   # (route_m, lanes): where the plan's lane offset changes
         self._pass_from_lane: Optional[int] = None  # passing a parked car: the lane it is in
@@ -1429,11 +1430,10 @@ class CarlaSimulation(Simulation):
                 continue
             along, side = nearest
             blocked[car.id] = car
-            if car.id not in self._npc_blocked:
-                try:
-                    self._traffic_manager.force_lane_change(car, side > 0)   # obstacle on its right: go left
-                except (AttributeError, RuntimeError):
-                    pass
+            if not self._npc_obstacle_lane_changed.get(car.id):
+                # Away from the obstacle (on its right: go left), and only into a free lane.
+                if self._npc_change_lane_safely(car, to_right=side < 0):
+                    self._npc_obstacle_lane_changed[car.id] = True
             room = along - car.bounding_box.extent.x - 5.0
             kmh = 3.6 * math.sqrt(2.0 * 2.5 * max(0.0, room))
             try:
@@ -1450,6 +1450,40 @@ class CarlaSimulation(Simulation):
                 except (AttributeError, RuntimeError):
                     pass
         self._npc_blocked = blocked
+        self._npc_obstacle_lane_changed = {i: v for i, v in self._npc_obstacle_lane_changed.items() if i in blocked}
+
+    def _npc_change_lane_safely(self, car, to_right: bool) -> bool:
+        """Ask the Traffic Manager to move a background car one lane over -- but only if
+        that lane is really free beside and around it.  (CARLA's force_lane_change does
+        not look: it moves the car over even into another car, e.g. the AV.)"""
+        try:
+            location = car.get_location()
+            here = self.map.get_waypoint(location)
+        except RuntimeError:
+            return False
+        if here is None or here.is_junction:
+            return False
+        target = here.get_right_lane() if to_right else here.get_left_lane()
+        if target is None or target.lane_type != carla.LaneType.Driving or (target.lane_id > 0) != (here.lane_id > 0):
+            return False
+        forward = here.transform.get_forward_vector()
+        center = target.transform.location
+        others = [v for v in self.world.get_actors().filter("vehicle.*") if v.id != car.id] + self._parked_cars
+        for other in others:
+            try:
+                spot = other.get_location()
+            except RuntimeError:
+                continue
+            along = (spot.x - location.x) * forward.x + (spot.y - location.y) * forward.y
+            across = abs((spot.x - center.x) * forward.y - (spot.y - center.y) * forward.x)
+            near = 25.0 if other.id == self.ego.id else 15.0          # extra room around the AV
+            if -near < along < near + 5.0 and across < target.lane_width / 2.0 + 1.2:
+                return False
+        try:
+            self._traffic_manager.force_lane_change(car, to_right)      # CARLA: True = to the right
+        except (AttributeError, RuntimeError):
+            return False
+        return True
 
     def _hold_npc(self, car, now: float, to_line: float = 0.0) -> None:
         """Slow a background car smoothly to a stop at its line (about 2.5 m/s^2)."""
@@ -3131,10 +3165,9 @@ class CarlaSimulation(Simulation):
             distance = here.distance(ego)
             if watch["tries"] < 2:
                 watch["tries"] += 1
-                try:
-                    manager.force_lane_change(car, watch["tries"] == 1)    # left first, then right
-                except (AttributeError, RuntimeError):
-                    pass
+                # Around whatever holds it -- only into a lane that is free (left first, then right).
+                if not self._npc_change_lane_safely(car, to_right=False):
+                    self._npc_change_lane_safely(car, to_right=True)
                 continue                       # (never "pushes through": that made cars crash into each other)
             if distance > settings.NPC_RELOCATE_MIN_DISTANCE_METERS:     # out of the cameras' sight only
                 points = self._npc_spawn_points(settings.NPC_RELOCATE_MIN_DISTANCE_METERS)

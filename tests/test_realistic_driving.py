@@ -253,3 +253,34 @@ def test_parked_car_replacement_never_lands_on_a_vehicle(fake_carla_module):
         for b in world.vehicles():
             if a is not b:
                 assert a.loc.distance(b.loc) > 4.0
+
+
+def test_background_cars_are_never_pushed_into_the_av(fake_carla_module):
+    """A background car standing beside the AV for a long time (CARLA's forced lane
+    change would move it over without looking): it must not be shoved into the AV."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=0.0, npcs=[(-1, 1.0, 0.0), (-1, 30.0, 0.0)])
+    sim.mode = DrivingMode.HOLDING
+    sim._wanted_cars = len(sim._npc_cars)
+    for car in sim._npc_cars:
+        car.cruise = 0.0
+    for _ in range(int(60 / DT)):
+        clock[0] += DT
+        sim._manage_traffic()
+    beside = sim._npc_cars[0]
+    assert beside.lane == -1 and outline_gap(ego, beside) > 0.3, (beside.lane, outline_gap(ego, beside))
+
+
+def test_background_car_goes_around_a_cone_on_the_correct_side(fake_carla_module):
+    clock = fake_carla_module
+    # Westbound car in its right lane (2); a cone ahead in that lane: it must move LEFT (to lane 1).
+    sim, world, ego = make(clock, av_x=-300.0, speed=0.0, npcs=[(2, 120.0, 9.0)], props=[(40.0, -5.25)])
+    sim.mode = DrivingMode.HOLDING
+    car = sim._npc_cars[0]
+    for _ in range(int(20 / DT)):
+        clock[0] += DT
+        sim._tick_count += 1
+        car.step(DT)
+        if sim._tick_count % 2 == 0:
+            sim._keep_traffic_off_obstacles()
+    assert car.lane == 1 and car.loc.x < 40.0 - 5.0, (car.lane, car.loc.x)
