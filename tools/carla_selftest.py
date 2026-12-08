@@ -1,0 +1,227 @@
+"""AUTOSIM self-test against a real CARLA server (no GUI, no participant).
+
+Drives a scenario in AV mode for a few minutes, presses Pull Over every so often,
+and measures what matters for realism:
+
+  * collisions of the AV (and what with),
+  * how close the AV came to other vehicles while pulling over,
+  * lane changes in or right next to intersections,
+  * background cars that disappeared (CARLA deleting them),
+  * background cars standing still for a long time (stuck traffic),
+  * the map's parked cars: how many were replaced by real parked vehicles.
+
+It ends with PASS / FAIL lines and writes the same text to a report file.
+
+Usage (CARLA must be running):
+    python tools/carla_selftest.py
+    python tools/carla_selftest.py --minutes 8 --scenario heavy_traffic_day
+    python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenario blocked_lane
+"""
+
+import argparse
+import math
+import os
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from autosim import settings  # noqa: E402
+from autosim.scenario import load_scenarios  # noqa: E402
+from autosim.simulation import DrivingMode  # noqa: E402
+from autosim.version import describe  # noqa: E402
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--battery", default=os.path.join(ROOT, "scenarios", "heavy_traffic_battery.csv"))
+    parser.add_argument("--scenario", default="", help="scenario_id (default: the first one)")
+    parser.add_argument("--minutes", type=float, default=6.0)
+    parser.add_argument("--pull-over-every", type=float, default=45.0, help="seconds between Pull Over presses")
+    parser.add_argument("--host", default=settings.CARLA_HOST)
+    parser.add_argument("--port", type=int, default=settings.CARLA_PORT)
+    parser.add_argument("--report", default=os.path.join(ROOT, "selftest_report.txt"))
+    options = parser.parse_args()
+
+    from autosim.simulation_carla import CarlaSimulation, carla
+    scenarios = load_scenarios(options.battery)
+    chosen = [s for s in scenarios if s.scenario_id == options.scenario] if options.scenario else scenarios[:1]
+    if not chosen:
+        print("No scenario '{}' in {}".format(options.scenario, options.battery))
+        return 2
+    scenario = chosen[0]
+    lines = []
+
+    def say(text: str) -> None:
+        print(text)
+        lines.append(text)
+
+    say("AUTOSIM self-test  version {}  scenario {}  ({:.0f} min)".format(describe(), scenario.scenario_id,
+                                                                          options.minutes))
+    sim = CarlaSimulation(options.host, options.port)
+    sim.connect()
+    sim.load_scenario(scenario.scene, scenario.time_of_day, scenario.weather, scenario.lights, [],
+                      scenario.target_speed_mph, False)
+    sim.resume_autonomy()
+    world = sim.world
+    say("Map {}: {} parked cars replaced by real parked vehicles, {} left as stand-ins; {} background cars, "
+        "{} pedestrians".format(sim.map.name.split("/")[-1], len(sim._parked_actors), len(sim._parked_cars),
+                                len(sim._npc_cars), len(sim._npc_walkers)))
+
+    start = time.monotonic()
+    end = start + options.minutes * 60.0
+    next_pull = start + options.pull_over_every
+    pull_started = None
+    pulls = []                       # (result, closest metres, seconds)
+    pull_closest = 99.0
+    collisions_seen = 0
+    collision_log = []
+    lane_changes_near_junction = []
+    last_lane = None
+    npc_ids = {car.id for car in sim._npc_cars}
+    lost = 0
+    standing = {}                    # npc id -> since when it stands
+    long_stands = {}                 # npc id -> longest stand (s)
+    av_waits = {}                    # waiting_for -> longest (s)
+    av_wait_since = None
+    route_m_at = []
+    tick = 1.0 / 20.0
+    last = time.monotonic()
+    while time.monotonic() < end:
+        now = time.monotonic()
+        state = sim.tick(now - last)
+        last = now
+
+        # Collisions.
+        if state.collision_count > collisions_seen:
+            collisions_seen = state.collision_count
+            collision_log.append("{:.0f}s {} (mode {}, {:.1f} mph)".format(now - start, state.last_collision_with,
+                                                                           state.mode, state.speed_mph))
+        # Lane (relative to the route) changing in / next to an intersection.
+        if sim.route is not None:
+            ego = sim.ego.get_location()
+            _, lateral, index = sim.route.project(ego.x, ego.y, near_index=sim.route_index)
+            width = sim.route.waypoints[index].lane_width or 3.5
+            lane = int(round(lateral / width))
+            if sim.mode == DrivingMode.AUTONOMOUS and last_lane is not None and lane != last_lane:
+                front = state.route_traveled_m
+                near = any(j["entry_m"] - 8.0 <= front <= j["exit_m"] + 2.0 for j in sim._route_junctions())
+                if near:
+                    lane_changes_near_junction.append("{:.0f}s at {:.0f} m".format(now - start, front))
+            last_lane = lane if sim.mode == DrivingMode.AUTONOMOUS else None
+            route_m_at.append(state.route_traveled_m)
+
+        # Pull over now and then; measure how close it comes to other vehicles.
+        if pull_started is None and now >= next_pull and sim.mode == DrivingMode.AUTONOMOUS:
+            sim.pull_over()
+            pull_started, pull_closest, pull_collisions = now, 99.0, collisions_seen
+        if pull_started is not None:
+            ego_transform = sim.ego.get_transform()
+            for vehicle in world.get_actors().filter("vehicle.*"):
+                if vehicle.id == sim.ego.id:
+                    continue
+                pull_closest = min(pull_closest, _outline_gap(ego_transform, sim.ego.bounding_box.extent,
+                                                              vehicle.get_transform(), vehicle.bounding_box.extent))
+            done = sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING, DrivingMode.DROPPING_OFF,
+                                DrivingMode.ROUTE_COMPLETE, DrivingMode.PICKING_UP)
+            if done or now - pull_started > 90.0:
+                result = "pulled over" if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.DROPPING_OFF,
+                                                       DrivingMode.PICKING_UP) else \
+                    "stopped: {}".format(sim.stop_reason or sim.mode) if done else "did not finish in 90 s"
+                if collisions_seen > pull_collisions:
+                    result += " WITH COLLISION"
+                pulls.append((result, pull_closest, now - pull_started))
+                pull_started = None
+                next_pull = now + options.pull_over_every
+                if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING):
+                    time.sleep(1.0)
+                    sim.resume_autonomy()
+        if sim.mode == DrivingMode.ROUTE_COMPLETE:
+            sim.start_next_trip(150.0, 400.0)
+
+        # The AV standing for a long time, and why.
+        if state.speed_mph < 0.5 and sim.mode == DrivingMode.AUTONOMOUS:
+            if av_wait_since is None:
+                av_wait_since = (now, state.waiting_for or "?")
+            reason = av_wait_since[1]
+            av_waits[reason] = max(av_waits.get(reason, 0.0), now - av_wait_since[0])
+        else:
+            av_wait_since = None
+
+        # Background cars: lost, or standing for long.
+        alive = {car.id for car in sim._npc_cars}
+        world_ids = {a.id for a in world.get_actors().filter("vehicle.*")}
+        for car_id in list(npc_ids):
+            if car_id not in world_ids:
+                lost += 1
+                npc_ids.discard(car_id)
+        npc_ids |= alive
+        for car in sim._npc_cars:
+            try:
+                velocity = car.get_velocity()
+                red = car.is_at_traffic_light() and car.get_traffic_light_state() == carla.TrafficLightState.Red
+            except RuntimeError:
+                continue
+            if math.hypot(velocity.x, velocity.y) < 0.3 and not red:
+                standing.setdefault(car.id, now)
+                long_stands[car.id] = max(long_stands.get(car.id, 0.0), now - standing[car.id])
+            else:
+                standing.pop(car.id, None)
+        time.sleep(max(0.0, tick - (time.monotonic() - now)))
+
+    distance = (route_m_at[-1] - route_m_at[0]) if route_m_at else 0.0
+    sim.cleanup_scenario()
+
+    say("")
+    say("AV drove {:.0f} m in {:.0f} s.".format(distance, options.minutes * 60))
+    say("Collisions: {}".format(len(collision_log)))
+    for entry in collision_log:
+        say("   " + entry)
+    say("Pull-overs: {}".format(len(pulls)))
+    for result, closest, seconds in pulls:
+        say("   {:<45} closest to another vehicle {:.1f} m, took {:.0f} s".format(result, closest, seconds))
+    say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
+    for entry in lane_changes_near_junction[:10]:
+        say("   " + entry)
+    stuck = sorted(((t, i) for i, t in long_stands.items() if t > 60.0), reverse=True)
+    say("Background cars that disappeared: {}".format(lost))
+    say("Background cars standing over 60 s (not at a red light): {}{}".format(
+        len(stuck), "  (longest {:.0f} s)".format(stuck[0][0]) if stuck else ""))
+    say("AV longest waits: " + (", ".join("{} {:.0f} s".format(k, v) for k, v in
+                                          sorted(av_waits.items(), key=lambda kv: -kv[1])) or "none"))
+    say("")
+    checks = [
+        ("no collisions", not collision_log),
+        ("pull-overs keep >= 0.5 m from other vehicles", all(c >= 0.5 for _, c, _ in pulls)),
+        ("every pull-over finished", all(r.startswith("pulled over") and "COLLISION" not in r for r, _, _ in pulls)),
+        ("no lane changes in / next to intersections", not lane_changes_near_junction),
+        ("no background cars disappeared", lost == 0),
+        ("no background car stuck over 60 s", not stuck),
+        ("the AV made progress", distance > 200.0),
+    ]
+    for name, ok in checks:
+        say("{}  {}".format("PASS" if ok else "FAIL", name))
+    with open(options.report, "w") as handle:
+        handle.write("\n".join(lines) + "\n")
+    print("\nReport written to {}".format(options.report))
+    return 0 if all(ok for _, ok in checks) else 1
+
+
+def _outline_gap(a, a_extent, b, b_extent) -> float:
+    """Rough smallest distance between two car outlines (each as 3 circles along its length)."""
+    def circles(transform, extent):
+        forward = transform.get_forward_vector()
+        radius = extent.y
+        step = max(0.0, extent.x - radius)
+        return [(transform.location.x + forward.x * d, transform.location.y + forward.y * d, radius)
+                for d in (-step, 0.0, step)]
+    best = 99.0
+    for ax, ay, ar in circles(a, a_extent):
+        for bx, by, br in circles(b, b_extent):
+            best = min(best, math.hypot(ax - bx, ay - by) - ar - br)
+    return best
+
+
+if __name__ == "__main__":
+    sys.exit(main())

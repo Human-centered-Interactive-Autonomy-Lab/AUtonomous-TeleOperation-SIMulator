@@ -80,6 +80,28 @@ Each scenario ends when the operator presses **End supervision**. Close the
 window (or press Shift+Esc) to stop early. Data is saved either way, in
 `data/<participant>_<date>_<time>/`.
 
+### Which version is running?
+
+The window title ends with the date and commit of the code, e.g.
+`AUTOSIM - Remote Operator Station  [2026-12-08 1a2b3c4]`, and the terminal
+prints the same line at start. After `git pull`, check that it matches the
+newest commit on GitHub. `+ local edits` means files in your copy were changed
+by hand (see `git status`).
+
+### Self-test in CARLA (no GUI)
+
+`tools/carla_selftest.py` drives a scenario by itself for a few minutes,
+presses Pull Over every 45 s, and reports collisions, how close pull-overs
+come to other vehicles, lane changes in / next to intersections, background
+cars that disappeared or stood still for over a minute, and how many of the
+map's parked cars were replaced by real parked vehicles. It ends with PASS /
+FAIL lines and writes `selftest_report.txt`:
+
+```bash
+python tools/carla_selftest.py                                   # heavy traffic, 6 min
+python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenario blocked_lane --minutes 4
+```
+
 ### Testing in heavy traffic
 
 `scenarios/heavy_traffic_battery.csv` drives an 800 m route (then keeps picking
@@ -105,10 +127,20 @@ For even more traffic, raise the numbers in the scene's `"traffic"` line
 
 The terminal reports how much traffic was spawned ("Background traffic: 60
 of 60 cars, 40 of 40 pedestrians"). AUTOSIM keeps it moving and complete:
-a background car stuck for 20 s is nudged, and moved elsewhere if it stays
-stuck out of the operator's view; idle pedestrians walk on; a car or
-pedestrian that CARLA removes (e.g. it fell through the map) is reported
-and replaced. Settings: `NPC_*` in `autosim/settings.py`.
+a background car stuck for 20 s is asked to change lanes, and moved elsewhere
+only if it stays stuck 120 m or more from the AV (out of the cameras' sight);
+idle pedestrians walk on; a car or pedestrian that CARLA removes (e.g. it fell
+through the map) is reported and replaced out of sight. CARLA's Traffic
+Manager normally *deletes* any of its cars that stands still for 90 s;
+AUTOSIM's background cars are exempt (role "hero"). Background cars are
+ordinary cars and vans (no trucks, buses or emergency vehicles), stop before
+scenario obstacles such as cones, and give the AV its turn at intersections.
+Scenes without a `"traffic"` entry get everyday traffic
+(`DEFAULT_TRAFFIC_VEHICLES` / `DEFAULT_TRAFFIC_WALKERS`; `"traffic":
+{"vehicles": 0, "walkers": 0}` turns it off). The map's own parked cars are
+replaced by real parked vehicles, so the AV, the background traffic and the
+collision checks all see them (`REPLACE_MAP_PARKED_CARS`). Settings: `NPC_*`
+in `autosim/settings.py`.
 
 ## Writing your own experiment
 

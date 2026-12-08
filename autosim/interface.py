@@ -145,13 +145,14 @@ class OperatorInterface:
 
     def handle_events(self, session: Optional[ScenarioSession]) -> bool:
         """Process pending events.  Returns False when the window was closed."""
+        clicked = False
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return False
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE and (pygame.key.get_mods() & pygame.KMOD_SHIFT):
                 return False   # Shift+Esc quits (plain Esc is too easy to hit by accident)
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
-                self._close_overlays()
+                self._close_overlays(session)
             if event.type == pygame.VIDEORESIZE:
                 self.screen = pygame.display.set_mode((max(640, event.w), max(400, event.h)), pygame.RESIZABLE)
                 self.resize(self.screen.get_size())
@@ -160,6 +161,9 @@ class OperatorInterface:
             if session is None:
                 continue
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                if clicked:
+                    continue        # a second click before the screen is redrawn would hit stale buttons
+                clicked = True
                 for hotspot in sorted(self._hotspots, key=lambda h: -h.layer):
                     if hotspot.rect.collidepoint(event.pos):
                         hotspot.on_press()
@@ -179,7 +183,9 @@ class OperatorInterface:
         pressed = pygame.key.get_pressed()
         return {name: any(pressed[key] for key in keys) for name, keys in MANUAL_KEYS.items()}
 
-    def _close_overlays(self) -> None:
+    def _close_overlays(self, session: Optional[ScenarioSession] = None) -> None:
+        if self.open_dialog == "call" and session is not None and session.call_partner:
+            actions.hang_up(session)                  # closing the call window ends the call
         self.open_dialog = None
         self.open_notification = None
         self.show_notification_list = False
@@ -451,11 +457,13 @@ class OperatorInterface:
         zoom_out = Rect(content.right - size - 2, content.y + 4, size, size)
         self._button(zoom_in, "+", "normal", lambda: self._zoom(1 / settings.MAP_ZOOM_STEP, session))
         self._button(zoom_out, "-", "normal", lambda: self._zoom(settings.MAP_ZOOM_STEP, session))
-        x = content.x + 4
+        x, y = content.x + 4, content.y + 4
         button_height = int(self.fonts["small"].get_height() * 1.7)
         for action in actions.actions_in_group("map", session.scenario.hidden_buttons):
             width = self.fonts["small"].size(action.label)[0] + 24
-            self._action_button(Rect(x, content.y + 4, width, button_height), action, session, font="small")
+            if x + width > zoom_in.x - 6 and x > content.x + 4:     # no room before the zoom buttons:
+                x, y = content.x + 4, y + button_height + 4           # next row
+            self._action_button(Rect(x, y, width, button_height), action, session, font="small")
             x += width + 4
         gps = "{:.{d}f}°, {:.{d}f}°".format(state.latitude, state.longitude, d=settings.GPS_DECIMALS)
         gps_surface = self._text(gps, "small", C["text"])
@@ -523,9 +531,9 @@ class OperatorInterface:
         for index, action in enumerate(drive):
             self._action_button(Rect(right.x, right.y + index * (height + gap), right.width, height), action, session,
                                 font="title")
-        for action in end_buttons:
-            width = self.fonts["normal"].size(action.label)[0] + 28
-            self._action_button(Rect(content.right - width, content.bottom - end_height, width, end_height),
+        for action in end_buttons:     # in the right column (never over the command list)
+            width = min(self.fonts["normal"].size(action.label)[0] + 28, right.width)
+            self._action_button(Rect(right.right - width, content.bottom - end_height, width, end_height),
                                 action, session)
 
 
@@ -695,6 +703,8 @@ class OperatorInterface:
         box = self._overlay_box(0.24, len(options) + len(body_lines) + 1, "status")
 
         def close() -> None:
+            if name == "call" and session.call_partner:
+                actions.hang_up(session)              # closing the call window ends the call
             self.open_dialog = None
         content = self._dialog_frame(box, dialog.title, close)
         y = content.y
@@ -765,11 +775,18 @@ class OperatorInterface:
             self._blit_text(line, "normal", C["text"], (content.x, y))
             y += self.fonts["normal"].get_height() + 2
         height = self.fonts["normal"].get_height() + 10
+        if notification.handled and notification.actions:
+            self._blit_text("(answered)", "normal", C["text_dim"], (content.x, y + 6))
+            return
         for label, function in notification.actions:
             def run(function=function) -> None:
                 notification.handled = True
                 self.open_notification = None
-                function()
+                try:
+                    function()
+                except Exception as error:        # a task script's bug must not end the experiment
+                    session.log("task_error", where="notification_action", error=repr(error))
+                    print("[interface] Notification action failed: {!r}".format(error))
             self._button(Rect(content.x, y + 6, content.width, height), label, "primary", run, layer=2)
             y += height + 6
 

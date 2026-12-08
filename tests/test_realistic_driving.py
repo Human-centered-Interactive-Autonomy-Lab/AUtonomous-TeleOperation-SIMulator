@@ -1,0 +1,232 @@
+"""The AV among parked cars and background traffic (fake CARLA: tests/fake_carla.py).
+
+Checks the behaviours operators reported as unrealistic: pulling over into parked
+cars, crashing into slower cars, background cars being deleted or driving into
+cones.  Nothing here needs CARLA; tools/carla_selftest.py checks the same in CARLA.
+"""
+
+import types
+
+import pytest
+
+import fake_carla
+from fake_carla import Agent, EnvObject, Ego, Map, TrafficManager, Vehicle, Waypoint, World, outline_gap
+
+fake = fake_carla.install()
+from autosim import settings, simulation_carla as sc  # noqa: E402
+from autosim.simulation import DrivingMode  # noqa: E402
+
+DT = 0.05
+
+
+@pytest.fixture(autouse=True)
+def fake_carla_module(monkeypatch):
+    monkeypatch.setattr(sc, "carla", fake)
+    clock = [1000.0]
+    monkeypatch.setattr(sc, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    return clock
+
+
+def make(clock, av_x=0.0, speed=9.0, parked=(), npcs=(), props=()):
+    world = World()
+    sim = sc.CarlaSimulation()
+    sim._RoadOption = types.SimpleNamespace(LANEFOLLOW="follow")
+    sim.world, sim.map = world, Map()
+    sim.agent = Agent(world)
+    ego = Ego(world, -2, av_x, speed)
+    world.actors.append(ego)
+    sim.ego = ego
+    world.env = [EnvObject(9000 + i, x, 8.0, along_y=(i % 2 == 0)) for i, x in enumerate(parked)]
+    sim._cache_traffic_controls()
+    sim._park_map_cars()
+    sim.route = sc._Route([Waypoint(-2, x) for x in range(int(av_x) - 20, int(av_x) + 900, 2)])
+    sim.route_index = 0
+    sim.mode = DrivingMode.AUTONOMOUS
+    sim.target_speed_mph = 25.0
+    sim._follow_route_lane()
+    sim._update_state()
+    sim._traffic_manager = TrafficManager()
+    for lane, x, v in npcs:
+        car = Vehicle(world, lane, x, v)
+        world.actors.append(car)
+        sim._npc_cars.append(car)
+    for x, y in props:
+        prop = Vehicle(world, -2, x, 0.0, "static.prop.constructioncone")
+        prop.loc = fake.Location(x, y)
+        prop.static = True
+        world.props.append(prop)
+        sim.spawned.append(prop)
+        sim.scene_actor_ids.add(prop.id)
+    sim._passenger_ids = lambda: set()
+    sim._start_dropoff = lambda: False
+    sim.set_hazard_lights = lambda on: setattr(sim.state, "hazard_lights_on", on)
+    return sim, world, ego
+
+
+def run(sim, world, ego, clock, seconds, until=None):
+    """Advance; returns the closest outline gap between the AV and any vehicle."""
+    closest = 99.0
+    for _ in range(int(seconds / DT)):
+        clock[0] += DT
+        sim._tick_count += 1
+        sim._update_state()
+        control = sim._control_for_mode()
+        ego.step_av(sim, control, DT)
+        for car in world.vehicles():
+            if car is not ego:
+                car.step(DT)
+                closest = min(closest, outline_gap(ego, car))
+        if sim._tick_count % 2 == 0:
+            sim._referee_intersection()
+            sim._keep_traffic_off_obstacles()
+        if until is not None and until():
+            break
+    return closest
+
+
+def test_map_parked_cars_become_real_parked_vehicles(fake_carla_module):
+    sim, world, ego = make(fake_carla_module, parked=(40, 60, 80))
+    assert len(sim._parked_actors) == 3 and not sim._parked_cars
+    assert world.hidden == {9000, 9001, 9002}               # the map's own cars are hidden meanwhile
+    assert all(a.role == "parked" and abs(a.bounding_box.extent.x - 2.3) < 1e-6 for a in sim._parked_actors)
+    sim._restore_map_cars()
+    assert not world.hidden
+
+
+def test_pull_over_beside_a_parked_row_only_into_a_free_gap(fake_carla_module):
+    clock = fake_carla_module
+    row = [30, 37, 44, 51, 58, 65] + [100, 107, 114, 121]       # one gap, 65..100
+    sim, world, ego = make(clock, av_x=0.0, parked=row)
+    run(sim, world, ego, clock, 10.0, until=lambda: ego.loc.x >= 40.0)    # beside the parked cars
+    sc.CarlaSimulation.pull_over(sim)
+    closest = run(sim, world, ego, clock, 60.0, until=lambda: sim.mode != DrivingMode.PULLING_OVER)
+    assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
+    assert closest > 0.5, closest
+    assert 65 + 2.3 < ego.loc.x - 2.3 and ego.loc.x + 2.3 < 100 - 2.3, ego.loc.x
+    assert ego.loc.y > 6.0, "at the curb"
+
+
+def test_pull_over_with_the_curb_full_drives_on_and_stops_after_the_row(fake_carla_module):
+    clock = fake_carla_module
+    row = list(range(25, 160, 7))
+    sim, world, ego = make(clock, parked=row)
+    run(sim, world, ego, clock, 10.0, until=lambda: ego.loc.x >= 35.0)    # beside the parked cars
+    sc.CarlaSimulation.pull_over(sim)
+    closest = run(sim, world, ego, clock, 90.0, until=lambda: sim.mode != DrivingMode.PULLING_OVER)
+    assert sim.mode == DrivingMode.PULLED_OVER and closest > 0.5, (sim.mode, sim.stop_reason, closest)
+    assert ego.loc.x - 2.3 > row[-1] + 2.3
+
+
+def test_follows_a_slow_car_smoothly_then_passes_it_in_the_left_lane(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, speed=11.0, npcs=[(-2, 40.0, 2.0)])
+    slow = sim._npc_cars[0]
+    closest = run(sim, world, ego, clock, 45.0, until=lambda: ego.loc.x > slow.loc.x + 25)
+    assert closest > 1.0, closest
+    assert ego.loc.x > slow.loc.x + 10, "passed it"
+    assert sim.lane_offset in (-1, 0)
+
+
+def test_does_not_change_lanes_into_a_car(fake_carla_module):
+    clock = fake_carla_module
+    # Stopped car ahead in our lane; a stream of cars in the left lane.
+    npcs = [(-2, 30.0, 0.0)] + [(-1, x, 9.0) for x in (-60, -40, -20, 0, 20)]
+    sim, world, ego = make(clock, speed=6.0, npcs=npcs)
+    closest = run(sim, world, ego, clock, 30.0)
+    assert closest > 0.5, closest
+
+
+def test_background_cars_are_never_deleted_and_are_ordinary_cars(fake_carla_module):
+    sim, world, ego = make(fake_carla_module)
+    ids = [b.id for b in sim._npc_car_blueprints()]
+    assert not any(word in i for i in ids for word in ("police", "firetruck", "fusorosa"))
+    sim._npc_spawn_points = lambda away: [fake.Transform(fake.Location(300, 5.25))]
+    assert sim._spawn_npc_car(away_from_ego=10.0)
+    assert sim._npc_cars[-1].role == "hero"                  # CARLA's Traffic Manager never deletes these
+
+
+def test_background_car_stops_before_a_cone_in_its_lane(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=-200.0, speed=0.0, npcs=[(1, 120.0, 9.0)], props=[(40.0, -1.75)])
+    sim.mode = DrivingMode.HOLDING
+    car = sim._npc_cars[0]
+    for _ in range(int(25 / DT)):
+        clock[0] += DT
+        sim._tick_count += 1
+        car.step(DT)
+        if sim._tick_count % 2 == 0:
+            sim._keep_traffic_off_obstacles()
+    # It either changed into the free lane and passed, or waits before the cone.
+    assert car.lane == 2 or car.loc.x > 40.0 + 2.3 + 3.0, (car.lane, car.loc.x)
+
+
+def test_following_speed_keeps_a_safe_gap():
+    for gap, lead, ours in ((3.0, 0.0, 0.0), (2.0, 5.0, 5.0)):
+        assert sc._following_speed(gap, lead, ours) == 0.0
+    assert sc._following_speed(60.0, 10.0, 10.0) > 10.0      # far behind: catch up
+    assert sc._following_speed(12.0, 8.0, 10.0) < 8.0        # too close: drop back
+
+
+class JunctionWaypoint(Waypoint):
+    """The road with an intersection between x = 200 and x = 222 (straight through)."""
+
+    def __init__(self, lane, x):
+        super().__init__(lane, x)
+        self.is_junction = 200.0 <= x <= 222.0
+
+    def get_junction(self):
+        return types.SimpleNamespace(id=1, bounding_box=types.SimpleNamespace(
+            location=fake.Location(211.0, 0.0), extent=fake.Location(11.0, 11.0, 1.0)))
+
+    def next(self, d):
+        step = d if self.lane_id < 0 else -d
+        return [JunctionWaypoint(self.lane_id, self.transform.location.x + step)]
+
+    def _neighbour(self, right):
+        other = Waypoint._neighbour(self, right)
+        return None if other is None else JunctionWaypoint(other.lane_id, other.transform.location.x)
+
+
+def junction_road(sim, start):
+    sim.route = sc._Route([JunctionWaypoint(-2, x) for x in range(int(start) - 20, int(start) + 600, 2)])
+    sim.route_index = 0
+    sim._junctions_route = None
+    sim._follow_route_lane()
+    sim._update_state()
+
+
+def test_no_lane_change_starts_near_or_in_an_intersection(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=170.0, speed=0.0, npcs=[(-2, 186.0, 0.0)])   # stopped car just before it
+    junction_road(sim, 170.0)
+    run(sim, world, ego, clock, 15.0)
+    assert sim.lane_offset == 0, "no passing manoeuvre right before the intersection"
+    assert sim._lane_change_blocker(-1) == "near an intersection"
+
+
+def drive_left_lane_toward_junction(clock, start):
+    sim, world, ego = make(clock, av_x=start, speed=9.0)
+    junction_road(sim, start)
+    sim._shift_plan(-1)                       # already in the left lane (e.g. after passing) ...
+    sim.lane_target = 0                       # ... and would like to go back right
+    ego.loc = fake.Location(start, 1.75)
+    lanes, changed_at = set(), None
+    for _ in range(int(20 / DT)):
+        run(sim, world, ego, clock, DT)
+        if changed_at is None and abs(ego.loc.y - 1.75) > 1.0:
+            changed_at = ego.loc.x
+        if 196.0 <= ego.loc.x <= 226.0:
+            lanes.add(round(ego.loc.y, 0))
+    return lanes, changed_at
+
+
+def test_stays_in_the_left_lane_through_the_intersection(fake_carla_module):
+    lanes, changed_at = drive_left_lane_toward_junction(fake_carla_module, 168.0)   # 32 m before it
+    assert lanes == {2.0}, lanes             # y = 1.75: the left lane, all the way through
+    assert changed_at is None or changed_at > 222.0 + 2.0, changed_at
+
+
+def test_goes_back_right_only_well_before_the_intersection(fake_carla_module):
+    lanes, changed_at = drive_left_lane_toward_junction(fake_carla_module, 110.0)
+    assert changed_at is not None and changed_at < 200.0 - 20.0, changed_at
+    assert lanes == {5.0}, lanes             # then straight through in the right lane

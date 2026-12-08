@@ -71,6 +71,8 @@ class Dialog:
 
 def _emergency_stop(session) -> None:
     session.record_action("emergency_stop")
+    if settings.EMERGENCY_STOP_IGNORES_INPUT_DELAY and session.command_link.pending_count:
+        session.log("commands_cancelled", by="emergency_stop", commands=",".join(session.command_link.pending_names()))
     session.manual_control_active = False
     session.send_vehicle_command("emergency_stop", session.simulation.emergency_stop,
                                  immediate=settings.EMERGENCY_STOP_IGNORES_INPUT_DELAY)
@@ -85,6 +87,12 @@ def _pull_over(session) -> None:
 
 
 def _manual_control(session) -> None:
+    """A toggle: on = the operator drives; off again = the car holds (Resume AV hands back)."""
+    if session.manual_control_active:
+        session.record_action("manual_control_off")
+        session.release_manual_control()
+        session.feedback("Manual control off: the car holds. Press Resume AV to hand back.")
+        return
     session.record_action("manual_control")
     session.request_manual_control()
 
@@ -145,6 +153,8 @@ def _talk_toggle(who: str) -> Handler:
 
 def _call(partner: str) -> Handler:
     def handler(session) -> str:
+        if session.call_partner:                     # a new call ends the one still open
+            hang_up(session)
         session.call_partner = partner
         session.call_muted = False
         session.record_action("call", partner=partner, latitude=session.vehicle_state.latitude,
@@ -153,7 +163,9 @@ def _call(partner: str) -> Handler:
     return handler
 
 
-def _hang_up(session) -> None:
+def hang_up(session) -> None:
+    if not session.call_partner:
+        return
     session.record_action("hang_up", partner=session.call_partner)
     session.feedback("Call with {} ended.".format(session.call_partner))
     session.call_partner = ""
@@ -200,7 +212,8 @@ def _reroute_to(index: int) -> Handler:
             return
         session.record_action("reroute", alternate=index + 1)
         session.perform_outcome("reroute:{}".format(index + 1))
-        session.feedback("Rerouting.")
+        if not session.manual_control_active:      # (refused while driving manually: that message stays)
+            session.feedback("Rerouting.")
     return handler
 
 
@@ -274,7 +287,7 @@ DIALOGS: Dict[str, Dialog] = {
     ]),
     "call": Dialog("Call", [
         DialogOption("Mute / unmute", _mute),
-        DialogOption("Hang up", _hang_up, "danger"),
+        DialogOption("Hang up", hang_up, "danger"),
     ], text=lambda s: "On call with {}{}\nVehicle location is shared automatically.".format(
         s.call_partner, " (muted)" if s.call_muted else "")),
     "fleet": Dialog("Fleet services", [

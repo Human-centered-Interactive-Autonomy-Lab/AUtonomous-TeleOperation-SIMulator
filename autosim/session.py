@@ -243,8 +243,8 @@ class ScenarioSession:
     def answer(self, label: str) -> None:
         """The operator clicked an answer in the Decision panel."""
         decision = self.decision
-        if decision is None or decision.answer is not None:
-            return
+        if decision is None or decision.answer is not None or label not in dict(decision.options):
+            return                      # (a stale click, e.g. a double-click meant for the last question)
         decision.answer = label
         decision.answered_at = self.elapsed
         outcome = dict(decision.options).get(label, "none")
@@ -252,7 +252,11 @@ class ScenarioSession:
                            latency_s=round(decision.answered_at - decision.shown_at, 2))
         self.perform_outcome(outcome, delayed=True)
         if decision.on_answer is not None:
-            decision.on_answer(label)
+            try:
+                decision.on_answer(label)
+            except Exception as error:            # a task script's bug must not end the experiment
+                self.log("task_error", where="on_answer", error=repr(error))
+                print("[session] Task callback failed: {!r}".format(error))
         self._call_tasks("on_answer", label)
         self.decision_history.append(decision)
         self.decision = self.decision_queue.pop(0) if self.decision_queue else None
@@ -479,6 +483,10 @@ class ScenarioSession:
                 self.remove_alert(settings.PASSENGER_PICKUP_ALERT_TEXT)
             if state.mode == DrivingMode.ROUTE_COMPLETE:
                 self._on_route_complete()
+            if old == DrivingMode.MANUAL and state.mode != DrivingMode.MANUAL and self.manual_control_active \
+                    and "manual_control" not in self.command_link.pending_names():
+                self.manual_control_active = False
+                self.log("manual_control_ended", by="vehicle", new_mode=state.mode)
             if old:
                 self._call_tasks("on_mode_change", old, state.mode)
         if state.trip_leg != self._last_trip_leg:
@@ -494,7 +502,8 @@ class ScenarioSession:
             self._last_collisions = state.collision_count
             self.log("collision", other=state.last_collision_with, total=state.collision_count)
             self.add_alert("Collision detected", "critical")
-        if state.hazard_lights_on != self.hazard_lights_on:
+        if state.hazard_lights_on != self.hazard_lights_on and \
+                "hazard_lights" not in self.command_link.pending_names():
             self.hazard_lights_on = state.hazard_lights_on
         if state.waiting_for != self._last_waiting_for:   # the AV obeying a stop sign / giving way
             if state.waiting_for:

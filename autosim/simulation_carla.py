@@ -118,6 +118,15 @@ class _Route:
         return best[1], best[2], best[3]
 
 
+# Parked vehicles that replace the map's parked cars, by length (short, mid, long).
+PARKED_CAR_BLUEPRINTS = (
+    ("vehicle.audi.a2", "vehicle.mini.cooper_s_2021", "vehicle.nissan.micra", "vehicle.citroen.c3"),
+    ("vehicle.toyota.prius", "vehicle.seat.leon", "vehicle.lincoln.mkz_2020", "vehicle.audi.a2",
+     "vehicle.tesla.model3", "vehicle.mercedes.coupe_2020", "vehicle.nissan.patrol_2021"),
+    ("vehicle.mercedes.sprinter", "vehicle.volkswagen.t2_2021", "vehicle.ford.crown"),
+)
+
+
 class _ParkedCar:
     """A parked car that belongs to the map (an environment object, not an actor), made
     to look like a standing vehicle actor for the AV's checks."""
@@ -199,6 +208,7 @@ class CarlaSimulation(Simulation):
         self._npc_held_enough: set = set()          # held the longest allowed at this intersection
         self._referee_for: Optional[Dict[str, Any]] = None   # the intersection where it is the AV's turn
         self._turnaround: Optional[Dict[str, Any]] = None    # a three-point turn in progress (reroute)
+        self._npc_blocked: Dict[int, Any] = {}               # background cars stopped before a scene obstacle
         self._front_hit: Tuple[float, float, bool] = (0.0, 99.0, False)   # front sensors: (when, metres, vehicle?)
         self._offset_changes: List[Tuple[float, int]] = []   # (route_m, lanes): where the plan's lane offset changes
         self._pass_from_lane: Optional[int] = None  # passing a parked car: the lane it is in
@@ -225,6 +235,10 @@ class CarlaSimulation(Simulation):
         self._red_turn: Optional[Dict[str, Any]] = None     # intersection we are turning right on red at
         self._light_stops: List[Tuple[Any, Any, float]] = []    # (traffic light, its stop line, lane yaw)
         self._parked_cars: List["_ParkedCar"] = []          # parked cars that are part of the map (not actors)
+        self._parked_actors: List[Any] = []                 # ... replaced by real parked vehicles
+        self._parked_actor_ids: set = set()
+        self._lead: Optional[Tuple[float, float, Any]] = None   # the car ahead in our path: (gap, speed, it)
+        self._hidden_map_cars: set = set()                  # map objects hidden while replaced
         self._blocked_since: Optional[float] = None         # held by a vehicle / pedestrian since (AV mode)
         self._BasicAgent = self._GlobalRoutePlanner = self._RoadOption = None
 
@@ -273,6 +287,7 @@ class CarlaSimulation(Simulation):
         self.walker_progress = {}
         self._npc_cars, self._npc_walkers, self._npc_watch = [], [], {}
         self._npc_held = {}
+        self._npc_blocked = {}
         self.scene_actor_ids = set()
         self.actor_names = {}
         self._yielding = False
@@ -287,11 +302,17 @@ class CarlaSimulation(Simulation):
         self.target_speed_mph = target_speed_mph
 
         self._spawn_ego(scene)
+        self._park_map_cars()
         self.route = _Route(self._plan_route(self._ego_waypoint(), scene.route))
         self._extend_route_past_junction()
         self.route_index = 0
         self.agent = self._BasicAgent(self.ego, target_speed=target_speed_mph * MPH_TO_KMH,
-                                      opt_dict={"sampling_resolution": ROUTE_STEP_METERS},
+                                      opt_dict={"sampling_resolution": ROUTE_STEP_METERS,
+                                                # any vehicle whose outline is on our planned path
+                                                # (also half in the lane, or at the curb when
+                                                # pulling over), not only one centred in our lane
+                                                "use_bbs_detection": True,
+                                                "detection_speed_ratio": 0.8},
                                       map_inst=self.map, grp_inst=self._route_planner())
         self._follow_route_lane()
         if time_of_day == "night":
@@ -330,9 +351,11 @@ class CarlaSimulation(Simulation):
         if self.client is not None and self.spawned:
             commands = [carla.command.DestroyActor(actor) for actor in reversed(self.spawned)]
             self.client.apply_batch_sync(commands, False)
+        self._restore_map_cars()
         self.spawned = []
         self._npc_cars, self._npc_walkers, self._npc_watch = [], [], {}
         self._npc_held = {}
+        self._npc_blocked = {}
         self.dropoff = None
         self.pickup = None
         self.ego = None
@@ -364,6 +387,7 @@ class CarlaSimulation(Simulation):
         self._update_turn_signal()
         if self._tick_count % 2 == 0:
             self._referee_intersection()
+            self._keep_traffic_off_obstacles()
         return self.state
 
     def camera_frames(self) -> Dict[str, Tuple[float, Any]]:
@@ -405,14 +429,18 @@ class CarlaSimulation(Simulation):
                     self._extend_route_to(self.pull_over_end_m + 10.0)
                 self._check_curb_spot()
                 if self._curb_offset is not None:
-                    # Along the lane's centre past parked cars; to the curb only into the free spot.
-                    near = self.pull_over_end_m - self.state.route_traveled_m < settings.CURB_APPROACH_METERS
-                    wanted = self._curb_offset if near else 0.0
-                    if wanted != self._agent_offset:
+                    # Along the lane's centre past parked cars; to the curb only into the free spot,
+                    # and gradually (over ~6 m), like a driver -- not a swerve.
+                    remaining = self.pull_over_end_m - self.state.route_traveled_m
+                    near = remaining < settings.CURB_APPROACH_METERS
+                    share = max(0.0, min(1.0, (settings.CURB_APPROACH_METERS - remaining) /
+                                         (0.6 * settings.CURB_APPROACH_METERS)))
+                    wanted = round(self._curb_offset * share, 2)
+                    if abs(wanted - self._agent_offset) >= 0.05 or (wanted == 0.0) != (self._agent_offset == 0.0):
                         self.agent.set_offset(wanted)
                         self._agent_offset = wanted
-                        mph = settings.PULL_OVER_SPEED_MPH if near else settings.CURB_SEARCH_SPEED_MPH
-                        self.agent.set_target_speed(min(self.target_speed_mph, mph) * MPH_TO_KMH)
+                    mph = settings.PULL_OVER_SPEED_MPH if near else settings.CURB_SEARCH_SPEED_MPH
+                    self._set_speed(min(self.target_speed_mph, mph) * MPH_TO_KMH)
             if self.state.route_traveled_m >= self.pull_over_end_m or self.agent.done():
                 if stopped:
                     self.set_hazard_lights(True)
@@ -505,7 +533,7 @@ class CarlaSimulation(Simulation):
             return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
         if self._tick_count % OBSTACLE_CHECK_EVERY_TICKS == 0:
             blocking, walker_in_path = self._scan_path()
-            if blocking is not None and blocking.id < 0 and self._pass_parked_car(blocking):
+            if blocking is not None and self._is_parked_car(blocking) and self._pass_parked_car(blocking):
                 blocking = None               # a parked car in our lane: pass it in the next lane
             if blocking is not None and blocking.id == self._overtaking and self._pass_from_lane is not None:
                 blocking = None               # already on our way around it (waiting for a gap)
@@ -527,10 +555,94 @@ class CarlaSimulation(Simulation):
             return carla.VehicleControl(throttle=0.0, brake=1.0)   # about to hit something: brake now
         control = self.agent.run_step()
         reason = self._agent_hazard(control)
+        lead = self._lead
+        if not reason and lead is not None and lead[0] < 8.0 and self.state.speed_mps < 1.0:
+            reason, self._hazard_vehicle = "vehicle ahead", lead[2]     # following it to a stop
         queued = reason == "vehicle ahead" and self._in_queue()
         self._note_blocked(reason, queued)
-        self._manage_lanes(self._hazard_vehicle if reason == "vehicle ahead" and not queued else None)
+        slow_ahead = None
+        if lead is not None and not queued and not self._lead_waiting(lead[2]):
+            gap, lead_speed, vehicle = lead
+            wanted = self.target_speed_mph * MPH_TO_MPS
+            if (lead_speed < 0.5 and gap < 15.0) or (lead_speed < max(2.0, 0.4 * wanted) and gap < 20.0):
+                slow_ahead = vehicle                  # stopped / crawling ahead (not just traffic)
+        self._manage_lanes(slow_ahead if slow_ahead is not None else
+                           (self._hazard_vehicle if reason == "vehicle ahead" and not queued else None))
         return control
+
+    def _set_speed(self, kmh: float) -> None:
+        """Target speed for BasicAgent, capped by the car ahead (smooth following)."""
+        self._lead = self._lead_vehicle()
+        if self._lead is not None:
+            gap, lead_speed, vehicle = self._lead
+            # Behind a car standing for no traffic reason (parked, broken down) leave room to
+            # steer out and pass it; in a queue, close up like everyone else.
+            room = settings.FOLLOW_PASS_GAP_METERS if lead_speed < 0.5 and not self._lead_waiting(vehicle) \
+                else settings.FOLLOW_MIN_GAP_METERS
+            kmh = min(kmh, 3.6 * _following_speed(gap, lead_speed, self.state.speed_mps, room))
+        self.agent.set_target_speed(max(0.0, kmh))
+
+    def _lead_vehicle(self, reach: float = 50.0) -> Optional[Tuple[float, float, Any]]:
+        """(gap in metres bumper to bumper, its speed along our way, vehicle) for the nearest
+        vehicle -- moving, standing or parked -- whose outline is in our path ahead."""
+        if self.route is None or self.ego is None:
+            return None
+        ego = self.ego.get_location()
+        waypoints = self.route.waypoints
+        here = waypoints[min(self.route_index, len(waypoints) - 1)]
+        our_lateral = self.lane_offset * (here.lane_width or 3.5) + self._agent_offset
+        half = self.ego.bounding_box.extent
+        traveled = self.state.route_traveled_m
+        others = [v for v in self.world.get_actors().filter("vehicle.*") if v.id != self.ego.id]
+        others += self._parked_cars
+        best = None
+        for vehicle in others:
+            try:
+                location = vehicle.get_location()
+                if location.distance(ego) > reach + 10.0:
+                    continue
+                route_m, lateral, index = self.route.project(location.x, location.y,
+                                                             near_index=self.route_index, window=40)
+                ahead = route_m - traveled
+                if not 0.0 < ahead < reach:
+                    continue
+                path_yaw = waypoints[index].transform.rotation.yaw
+                its = vehicle.get_transform().rotation.yaw
+                turn = math.radians(its - path_yaw)
+                extent = vehicle.bounding_box.extent
+                along = abs(math.cos(turn)) * extent.x + abs(math.sin(turn)) * extent.y
+                across = abs(math.sin(turn)) * extent.x + abs(math.cos(turn)) * extent.y
+                if abs(lateral - our_lateral) > half.y + across + 0.3:
+                    continue                      # beside our path, not in it
+                gap = ahead - half.x - along
+                velocity = vehicle.get_velocity()
+                heading = waypoints[index].transform.get_forward_vector()
+                speed = velocity.x * heading.x + velocity.y * heading.y
+            except (RuntimeError, AttributeError):
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, speed, vehicle)
+        return best
+
+    def _lead_waiting(self, vehicle) -> bool:
+        """Is this car ahead just waiting in traffic (red light, or a car right in front of it)?"""
+        try:
+            if vehicle.is_at_traffic_light() and vehicle.get_traffic_light_state() != carla.TrafficLightState.Green:
+                return True
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            spot, heading = vehicle.get_location(), vehicle.get_transform().get_forward_vector()
+        except RuntimeError:
+            return False
+        for other in self.world.get_actors().filter("vehicle.*"):
+            if other.id in (vehicle.id, self.ego.id) or other.id in self._parked_actor_ids:
+                continue
+            offset = other.get_location() - spot
+            along = offset.x * heading.x + offset.y * heading.y
+            if 0.0 < along < 10.0 and abs(offset.x * heading.y - offset.y * heading.x) < 2.0:
+                return True
+        return False
 
     def _agent_hazard(self, control) -> str:
         """Why CARLA's BasicAgent is braking for a hazard: "red light", "vehicle ahead" or ""."""
@@ -657,14 +769,91 @@ class CarlaSimulation(Simulation):
                 if any(location.distance(spot) < 1.0 for spot in actors):
                     continue                                # an actor after all
                 seen.add(item.id)
-                found.append(_ParkedCar(-len(found) - 1, location, yaw,
-                                        carla.Vector3D(length, width, box.extent.z)))
+                car = _ParkedCar(-len(found) - 1, location, yaw, carla.Vector3D(length, width, box.extent.z))
+                car.map_object_id = item.id
+                found.append(car)
         if not found and labels:
             print("[carla] No parked cars found in the map's objects; relying on the front obstacle sensor.")
         return found
 
-    def _parked_near(self, location, radius: float) -> List["_ParkedCar"]:
-        return [car for car in self._parked_cars if car.get_location().distance(location) < radius]
+    def _parked_near(self, location, radius: float) -> List[Any]:
+        """Parked cars of the map near ``location``: the real parked vehicles that replaced
+        them and any that could not be replaced (stand-ins with the same position and size)."""
+        near = [car for car in self._parked_cars if car.get_location().distance(location) < radius]
+        for actor in self._parked_actors:
+            try:
+                if actor.get_location().distance(location) < radius:
+                    near.append(actor)
+            except RuntimeError:
+                pass
+        return near
+
+    def _is_parked_car(self, actor) -> bool:
+        return actor.id < 0 or actor.id in self._parked_actor_ids
+
+    def _park_map_cars(self) -> None:
+        """Replace the map's parked cars (scenery objects, invisible to CARLA's BasicAgent,
+        to the Traffic Manager's cars and to the collision checks) by real parked vehicles
+        of about the same size at the same spots: then everything sees and avoids them."""
+        self._parked_actors, self._parked_actor_ids = [], set()
+        if not settings.REPLACE_MAP_PARKED_CARS or not self._parked_cars:
+            return
+        ids = {car.map_object_id for car in self._parked_cars}
+        try:
+            self.world.enable_environment_objects(ids, False)
+        except (AttributeError, RuntimeError) as error:
+            print("[carla] Could not hide the map's parked cars ({}); using stand-ins.".format(error))
+            return
+        self._hidden_map_cars = set(ids)
+        library = self.world.get_blueprint_library()
+        kept = []
+        for car in self._parked_cars:
+            box = car.bounding_box.extent
+            names = PARKED_CAR_BLUEPRINTS[0 if box.x < 2.1 else 1 if box.x < 2.6 else 2]
+            names = names[car.map_object_id % len(names):] + names[:car.map_object_id % len(names)]
+            blueprint = next((b for b in (_find_blueprint(library, name) for name in names) if b is not None), None)
+            if blueprint is None:              # this CARLA version lacks those models: any ordinary car
+                fallback = self._npc_car_blueprints()
+                blueprint = fallback[car.map_object_id % len(fallback)] if fallback else None
+            actor = None
+            location = car.get_location()
+            for lift in (0.15, 0.5):
+                if blueprint is None:
+                    break
+                if blueprint.has_attribute("role_name"):
+                    blueprint.set_attribute("role_name", "parked")
+                transform = carla.Transform(carla.Location(location.x, location.y, location.z - box.z + lift),
+                                            car.get_transform().rotation)
+                actor = self.world.try_spawn_actor(blueprint, transform)
+                if actor is not None:
+                    break
+            if actor is None:                      # no room (e.g. our car right there): keep the map's car
+                kept.append(car)
+                try:
+                    self.world.enable_environment_objects({car.map_object_id}, True)
+                    self._hidden_map_cars.discard(car.map_object_id)
+                except (AttributeError, RuntimeError):
+                    pass
+                continue
+            try:
+                actor.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+            except RuntimeError:
+                pass
+            self.spawned.append(actor)
+            self._parked_actors.append(actor)
+            self._parked_actor_ids.add(actor.id)
+        self._parked_cars = kept
+        print("[carla] Parked cars: {} of the map's parked cars replaced by real parked vehicles{}.".format(
+            len(self._parked_actors), " ({} kept as stand-ins)".format(len(kept)) if kept else ""))
+
+    def _restore_map_cars(self) -> None:
+        if self._hidden_map_cars and self.world is not None:
+            try:
+                self.world.enable_environment_objects(self._hidden_map_cars, True)
+            except (AttributeError, RuntimeError):
+                pass
+        self._hidden_map_cars = set()
+        self._parked_actors, self._parked_actor_ids = [], set()
 
     def _route_junctions(self) -> List[Dict[str, Any]]:
         """The intersections along the current route (found once per route)."""
@@ -745,7 +934,7 @@ class CarlaSimulation(Simulation):
             self._red_turn = None                       # through the right turn on red: obey lights again
             self._agent_ignores_lights(False)
         if junction is None:
-            self.agent.set_target_speed(desired_kmh)
+            self._set_speed(desired_kmh)
             return None
         now = time.monotonic()
         stopped = self.state.speed_mph < settings.STOPPED_SPEED_MPH
@@ -773,7 +962,7 @@ class CarlaSimulation(Simulation):
                         return carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True)
                     junction["stop_done"] = True
             if stop_sign and not junction["stop_done"]:
-                self.agent.set_target_speed(desired_kmh)
+                self._set_speed(desired_kmh)
                 return None
         if settings.YIELD_AT_INTERSECTIONS:
             held = self._right_of_way(junction, front, now, stopped)
@@ -782,7 +971,7 @@ class CarlaSimulation(Simulation):
                     desired_kmh = min(desired_kmh, held)       # rolling up to the line
                 else:
                     return held
-        self.agent.set_target_speed(desired_kmh)
+        self._set_speed(desired_kmh)
         return None
 
     def _right_of_way(self, junction: Dict[str, Any], front: float, now: float, stopped: bool):
@@ -1191,6 +1380,60 @@ class CarlaSimulation(Simulation):
                     break
         self._release_npcs(keep, now)
 
+    def _keep_traffic_off_obstacles(self) -> None:
+        """CARLA's background cars only avoid vehicles, not cones, barriers or debris: one
+        heading for a scene obstacle in its lane changes lanes away from it (when the
+        Traffic Manager finds a gap) and meanwhile slows to a stop 5 m before it, like a
+        driver at a work zone.  It is let go once the obstacle is no longer ahead of it."""
+        if self._traffic_manager is None or not self._npc_cars:
+            return
+        props = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
+        if not props:
+            return
+        blocked = {}
+        for car in self._npc_cars:
+            if car.id in self._npc_held:
+                continue                                  # the intersection referee has it
+            try:
+                if not car.is_alive:
+                    continue
+                transform = car.get_transform()
+            except RuntimeError:
+                continue
+            forward, right = transform.get_forward_vector(), transform.get_right_vector()
+            nearest = None
+            for prop in props:
+                offset = prop.get_location() - transform.location
+                along = offset.x * forward.x + offset.y * forward.y
+                side = offset.x * right.x + offset.y * right.y
+                if 0.0 < along < 35.0 and abs(side) < 2.0 and (nearest is None or along < nearest[0]):
+                    nearest = (along, side)
+            if nearest is None:
+                continue
+            along, side = nearest
+            blocked[car.id] = car
+            if car.id not in self._npc_blocked:
+                try:
+                    self._traffic_manager.force_lane_change(car, side > 0)   # obstacle on its right: go left
+                except (AttributeError, RuntimeError):
+                    pass
+            room = along - car.bounding_box.extent.x - 5.0
+            kmh = 3.6 * math.sqrt(2.0 * 2.5 * max(0.0, room))
+            try:
+                limit = car.get_speed_limit() * (1.0 - settings.NPC_SPEED_BELOW_LIMIT_PERCENT / 100.0)
+                self._traffic_manager.set_desired_speed(car, min(limit, kmh) if kmh > 4.0 else 0.0)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+        for car_id, car in list(self._npc_blocked.items()):
+            if car_id not in blocked and car_id not in self._npc_held:
+                try:
+                    if car.is_alive:
+                        self._traffic_manager.vehicle_percentage_speed_difference(
+                            car, settings.NPC_SPEED_BELOW_LIMIT_PERCENT)
+                except (AttributeError, RuntimeError):
+                    pass
+        self._npc_blocked = blocked
+
     def _hold_npc(self, car, now: float, to_line: float = 0.0) -> None:
         """Slow a background car smoothly to a stop at its line (about 2.5 m/s^2)."""
         method = "speed"
@@ -1402,6 +1645,9 @@ class CarlaSimulation(Simulation):
         self.stop_reason = ""
 
     def soft_stop(self, reason: str = "") -> None:
+        if self.mode == DrivingMode.MANUAL:
+            print("[carla] Stop request ignored: the operator is driving manually ({}).".format(reason or "task"))
+            return
         self.mode = DrivingMode.STOPPING
         self.stop_reason = reason
 
@@ -2308,7 +2554,6 @@ class CarlaSimulation(Simulation):
     def _manage_lanes(self, hazard_vehicle: Optional[Any]) -> None:
         """AV mode: pass a stopped car in the next lane, then go back to the route's lane."""
         now = time.monotonic()
-        stopped = self.state.speed_mph < settings.STOPPED_SPEED_MPH
         if self._overtaking is not None or (self.lane_target != 0 and not self._curb_pending):
             passed = True
             if self._overtaking is not None:
@@ -2325,7 +2570,7 @@ class CarlaSimulation(Simulation):
                 self._overtaking = None
                 self._keep_lane_until_m = None
                 self.lane_target = 0                  # keep right except to pass
-        if hazard_vehicle is None or not stopped or not settings.OVERTAKE_STOPPED_VEHICLES:
+        if hazard_vehicle is None or not settings.OVERTAKE_STOPPED_VEHICLES:
             self._stuck_behind_since = None
             return
         if self._stuck_behind_since is None:
@@ -2340,7 +2585,7 @@ class CarlaSimulation(Simulation):
                 continue                              # could not make the turn ahead from there
             if lane is not None and (lane.lane_id > 0) == (waypoint.lane_id > 0):   # same direction only
                 if self._lane_change_blocker(self.lane_offset + side) is None:
-                    print("[carla] Passing a stopped {} on the {}.".format(_describe(hazard_vehicle),
+                    print("[carla] Passing a stopped / slow {} on the {}.".format(_describe(hazard_vehicle),
                                                                           "left" if side < 0 else "right"))
                     self._overtaking = hazard_vehicle.id
                     self.lane_target = self.lane_offset + side
@@ -2761,12 +3006,36 @@ class CarlaSimulation(Simulation):
         random.shuffle(points)
         return points
 
-    def _spawn_npc_car(self, away_from_ego: float) -> bool:
+    def _npc_car_blueprints(self) -> List[Any]:
+        """Ordinary cars and vans: no trucks or buses (they block Town10's tight turns) and no
+        police cars, ambulances or fire trucks (they would look like part of a scenario)."""
         library = self.world.get_blueprint_library()
-        blueprints = [b for b in library.filter("vehicle.*")
-                      if b.has_attribute("number_of_wheels") and b.get_attribute("number_of_wheels").as_int() == 4]
+        chosen = []
+        for blueprint in library.filter("vehicle.*"):
+            def attribute(name):
+                return blueprint.get_attribute(name).as_str() if blueprint.has_attribute(name) else ""
+            if attribute("number_of_wheels") not in ("", "4"):
+                continue
+            if attribute("base_type") and attribute("base_type").lower() not in ("car", "van"):
+                continue
+            if attribute("special_type").lower() == "emergency" or any(
+                    word in blueprint.id for word in ("police", "ambulance", "firetruck", "carlacola", "fusorosa",
+                                                      "cybertruck", "european_hgv")):
+                continue
+            chosen.append(blueprint)
+        return chosen or [b for b in library.filter("vehicle.*")]
+
+    def _spawn_npc_car(self, away_from_ego: float) -> bool:
+        blueprints = self._npc_car_blueprints()
         for point in self._npc_spawn_points(away_from_ego)[:10]:     # keep trying until one is free
-            car = self.world.try_spawn_actor(random.choice(blueprints), point)
+            blueprint = random.choice(blueprints)
+            if blueprint.has_attribute("role_name"):
+                # CARLA's Traffic Manager DELETES any of its cars that stands still for 90 s
+                # (e.g. queued behind the AV while the operator decides): "hero" cars are exempt.
+                blueprint.set_attribute("role_name", "hero")
+            if blueprint.has_attribute("color"):
+                blueprint.set_attribute("color", random.choice(blueprint.get_attribute("color").recommended_values))
+            car = self.world.try_spawn_actor(blueprint, point)
             if car is None:
                 continue
             car.set_autopilot(True, self._traffic_manager.get_port())
@@ -2829,7 +3098,7 @@ class CarlaSimulation(Simulation):
             if watch["nudged_until"] is not None and now >= watch["nudged_until"]:
                 manager.ignore_vehicles_percentage(car, 0)
                 watch["nudged_until"] = None
-            if here.distance(watch["spot"]) > 1.0 or car.id in self._npc_held:
+            if here.distance(watch["spot"]) > 1.0 or car.id in self._npc_held or car.id in self._npc_blocked:
                 watch.update(spot=here, since=now, tries=0)    # (a car waiting for the AV is not stuck)
                 continue
             if now - watch["since"] < settings.NPC_STUCK_SECONDS:
@@ -2847,11 +3116,8 @@ class CarlaSimulation(Simulation):
                     manager.force_lane_change(car, watch["tries"] == 1)    # left first, then right
                 except (AttributeError, RuntimeError):
                     pass
-                if distance > settings.NPC_NUDGE_MIN_DISTANCE_METERS:     # never pushes past near the AV
-                    manager.ignore_vehicles_percentage(car, 100)
-                    watch["nudged_until"] = now + 3.0
-                continue
-            if distance > settings.NPC_RELOCATE_MIN_DISTANCE_METERS:
+                continue                       # (never "pushes through": that made cars crash into each other)
+            if distance > settings.NPC_RELOCATE_MIN_DISTANCE_METERS:     # out of the cameras' sight only
                 points = self._npc_spawn_points(settings.NPC_RELOCATE_MIN_DISTANCE_METERS)
                 if points:
                     car.set_transform(points[0])
@@ -3112,6 +3378,23 @@ def _first_conflict(ours, theirs, width: float):
     norm = math.hypot(ux, uy) * math.hypot(vx, vy)
     merging = norm > 0 and (ux * vx + uy * vy) / norm > 0.8 and (c[0] - a[0]) ** 2 + (c[1] - a[1]) ** 2 < limit
     return our_in, our_out, their_in, their_out, merging
+
+
+def _following_speed(gap: float, lead_speed: float, speed: float, min_gap: Optional[float] = None) -> float:
+    """Speed (m/s) at which to follow a car ``gap`` metres ahead going ``lead_speed``:
+    keep FOLLOW_MIN_GAP_METERS + FOLLOW_TIME_GAP_SECONDS of distance, close or open the
+    gap smoothly, and never more than lets us stop behind it at a comfortable
+    FOLLOW_COMFORT_DECEL_MPS2 (no last-moment braking)."""
+    lead_speed = max(0.0, lead_speed)
+    min_gap = settings.FOLLOW_MIN_GAP_METERS if min_gap is None else min_gap
+    room = gap - min_gap
+    if room <= 0.0:
+        return 0.0
+    stop_behind = math.sqrt(lead_speed * lead_speed + 2.0 * settings.FOLLOW_COMFORT_DECEL_MPS2 * room)
+    if lead_speed < 0.5:
+        return stop_behind                   # standing: roll up and stop FOLLOW_MIN_GAP_METERS behind it
+    keep_gap = lead_speed + (gap - min_gap - settings.FOLLOW_TIME_GAP_SECONDS * speed) / 2.0
+    return max(0.0, min(stop_behind, keep_gap))
 
 
 def _time_to_cover(distance: float, speed: float, accel: float, top: float) -> float:
