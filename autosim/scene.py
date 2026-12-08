@@ -155,7 +155,11 @@ class Scene:
             str(name): Placement(value, "trigger '{}'".format(name))
             for name, value in data.get("triggers", {}).items()
         }
-        traffic = data.get("traffic", {})
+        # Background traffic.  A scene without a "traffic" entry gets the everyday amount
+        # from settings (a city street is never empty); "traffic": {"vehicles": 0} = none.
+        traffic = data.get("traffic", None)
+        if traffic is None:
+            traffic = {"vehicles": settings.DEFAULT_TRAFFIC_VEHICLES, "walkers": settings.DEFAULT_TRAFFIC_WALKERS}
         self.traffic_vehicles: int = int(traffic.get("vehicles", 0))
         self.traffic_walkers: int = int(traffic.get("walkers", 0))
         self.raw = data

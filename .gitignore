@@ -6,3 +6,4 @@ screenshots/
 *.egg-info/
 .venv/
 venv/
+selftest_report.txt

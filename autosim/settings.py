@@ -300,13 +300,19 @@ LANE_CHANGE_TIME_GAP_SECONDS: float = 3.0      # time a car behind needs to catc
 # Behind a stopped car (not a queue at a light) for this long: pass it in the
 # next lane in our direction (left first), then go back to the route's lane.
 OVERTAKE_STOPPED_VEHICLES: bool = True
-OVERTAKE_AFTER_SECONDS: float = 5.0
+OVERTAKE_AFTER_SECONDS: float = 3.0
+# Following traffic (AV mode): smooth, like a careful driver -- no brake-and-go.
+FOLLOW_TIME_GAP_SECONDS: float = 1.6     # time gap to the car ahead
+FOLLOW_MIN_GAP_METERS: float = 3.0       # bumper to bumper when stopped behind it
+FOLLOW_PASS_GAP_METERS: float = 6.0      # ... behind a parked / broken-down car (room to pass)
+FOLLOW_COMFORT_DECEL_MPS2: float = 2.0   # slow down for it no harder than this
 
 # Pulling over: the stop spot at the curb must be free (no parked car, obstacle
 # or person); otherwise the AV pulls forward to the next free spot.
 CURB_SPOT_CHECK_AHEAD_METERS: float = 25.0     # start checking this far before the spot
 CURB_SPOT_SEARCH_METERS: float = 60.0          # look this far ahead for a free spot
 CURB_SPOT_MARGIN_METERS: float = 2.0           # free space before and after the car
+REPLACE_MAP_PARKED_CARS: bool = True          # map parked cars -> real parked vehicles (seen by all)
 CURB_SPOT_ENTRY_METERS: float = 8.0            # plus this much free behind it, to drive into it
 CURB_APPROACH_METERS: float = 10.0             # steer to the curb only this close to the spot
 CURB_SPOT_GIVE_UP_METERS: float = 300.0        # no free spot within this: ask the operator
@@ -315,6 +321,8 @@ CURB_CLEAR_BEFORE_INTERSECTION_METERS: float = 10.0   # no stopping this close b
 CURB_CLEAR_AFTER_INTERSECTION_METERS: float = 6.0     # ... or after one (~20 ft)
 
 # Background traffic (CARLA's Traffic Manager and walker AI).
+DEFAULT_TRAFFIC_VEHICLES: int = 20           # scenes without a "traffic" entry get this much
+DEFAULT_TRAFFIC_WALKERS: int = 15
 NPC_FOLLOW_DISTANCE_METERS: float = 4.0       # gap background cars keep to the car ahead
 NPC_SPEED_BELOW_LIMIT_PERCENT: float = 20.0   # how far below the speed limit they drive
 NPC_YIELD_TO_AV: bool = True                 # background cars wait at intersections when it is the AV's turn
@@ -323,8 +331,7 @@ NPC_YIELD_MAX_SECONDS: float = 20.0          # never held longer than this
 # (lane change; away from the AV also briefly pushing past the car blocking
 # it); still stuck and out of the operator's view, it is moved elsewhere.
 NPC_STUCK_SECONDS: float = 20.0
-NPC_NUDGE_MIN_DISTANCE_METERS: float = 30.0
-NPC_RELOCATE_MIN_DISTANCE_METERS: float = 60.0   # also where lost cars are replaced
+NPC_RELOCATE_MIN_DISTANCE_METERS: float = 120.0   # also where lost cars are replaced
 NPC_PEDESTRIAN_IDLE_SECONDS: float = 10.0        # then a background pedestrian walks somewhere new
 
 # Held in AV mode by a stopped vehicle or a pedestrian ahead for this long: the

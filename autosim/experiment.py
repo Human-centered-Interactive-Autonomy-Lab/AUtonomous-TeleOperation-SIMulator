@@ -219,7 +219,10 @@ class ExperimentRunner:
         flags = pygame.FULLSCREEN if options.fullscreen else pygame.RESIZABLE
         size = (0, 0) if options.fullscreen else parse_window_size(options.window_size)
         screen = pygame.display.set_mode(size, flags)
-        pygame.display.set_caption(settings.WINDOW_TITLE)
+        from .version import describe
+        version = describe()
+        print("[experiment] AUTOSIM version {}".format(version))
+        pygame.display.set_caption("{}  [{}]".format(settings.WINDOW_TITLE, version))
         interface = OperatorInterface(screen)
         audio = Audio(options.audio)
         logger = DataLogger(options.output, options.participant, options.record)

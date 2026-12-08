@@ -45,6 +45,10 @@ class RecordingCar(OfflineSimulation):
         self.received.append("lane_" + direction)
         return True
 
+    def set_hazard_lights(self, on):
+        self.received.append("hazard_{}".format(on))
+        self.state.hazard_lights_on = on
+
     def reroute(self, alternate_index):
         self.received.append("reroute_{}".format(alternate_index))
         return True
@@ -134,3 +138,42 @@ def test_reroute_menu_always_offers_detours_and_turning_around(clock):
     options[2].handler(session)
     frames(session, clock, 0.2)
     assert car.received == ["reroute_1", "resume", "reroute_-1", "resume"], car.received
+
+
+def test_immediate_estop_cancels_commands_still_on_their_way(clock, monkeypatch):
+    monkeypatch.setattr(session_module.settings, "EMERGENCY_STOP_IGNORES_INPUT_DELAY", True)
+    monkeypatch.setattr(actions.settings, "EMERGENCY_STOP_IGNORES_INPUT_DELAY", True)
+    session, car, events = make(clock, input_delay=1.0)
+    session.vehicle_state.speed_mps = 0.0
+    press(session, "resume_av")
+    press(session, "emergency_stop")
+    frames(session, clock, 2.0)
+    assert car.received == ["estop"], car.received          # the resume sent before it never arrives
+    assert "commands_cancelled" in events
+
+
+def test_manual_control_button_is_a_toggle(clock):
+    session, car, _ = make(clock)
+    session.vehicle_state.speed_mps = 0.0
+    press(session, "manual_control")
+    frames(session, clock, 0.1)
+    press(session, "manual_control")
+    frames(session, clock, 0.1)
+    assert car.received == ["manual_on", "manual_off"] and not session.manual_control_active
+
+
+def test_hazard_switch_does_not_flip_back_while_the_command_travels(clock):
+    session, car, _ = make(clock, input_delay=1.0)
+    press(session, "hazard_lights")
+    frames(session, clock, 0.2)
+    assert session.hazard_lights_on                          # still showing what was clicked
+    press(session, "hazard_lights")
+    frames(session, clock, 2.0)
+    assert car.received[-2:] == ["hazard_True", "hazard_False"], car.received
+
+
+def test_answer_must_be_one_of_the_questions_options(clock):
+    session, _, events = make(clock)
+    session.ask("Is the road closed?", [("Yes", "none"), ("No", "none")])
+    session.answer("Turn around")
+    assert session.decision is not None and session.decision.answer is None

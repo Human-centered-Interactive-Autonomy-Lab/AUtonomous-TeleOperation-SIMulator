@@ -128,7 +128,11 @@ class CommandLink:
     def send(self, name: str, function: Callable[[], None], now: float, immediate: bool = False) -> float:
         """Schedule a command.  Returns the time it will execute."""
         if immediate:
+            # Overrides everything still on its way (e.g. E-STOP): commands sent before it must
+            # not arrive after it and undo it (a Resume AV driving off, Manual Control, ...).
             release = now
+            self._queue = []
+            self._last_release = now
         else:
             # Commands keep their order even if a later one draws a shorter delay.
             release = max(now + self.delay.sample(self.rng), self._last_release)
@@ -165,3 +169,7 @@ class CommandLink:
     @property
     def pending_count(self) -> int:
         return len(self._queue)
+
+    def pending_names(self) -> List[str]:
+        """Names of the commands still on their way to the vehicle."""
+        return [name for _, _, name, _ in self._queue]
