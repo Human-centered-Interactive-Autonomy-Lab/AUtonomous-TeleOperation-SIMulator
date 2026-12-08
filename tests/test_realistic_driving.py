@@ -84,7 +84,8 @@ def run(sim, world, ego, clock, seconds, until=None):
     return closest
 
 
-def test_map_parked_cars_become_real_parked_vehicles(fake_carla_module):
+def test_map_parked_cars_become_real_parked_vehicles(fake_carla_module, monkeypatch):
+    monkeypatch.setattr(sc.settings, "REPLACE_MAP_PARKED_CARS", True)     # optional (off by default)
     sim, world, ego = make(fake_carla_module, parked=(40, 60, 80))
     assert len(sim._parked_actors) == 3 and not sim._parked_cars
     assert world.hidden == {9000, 9001, 9002}               # the map's own cars are hidden meanwhile
@@ -232,7 +233,9 @@ def test_goes_back_right_only_well_before_the_intersection(fake_carla_module):
     assert lanes == {5.0}, lanes             # then straight through in the right lane
 
 
-def test_parked_car_replacement_never_lands_on_a_vehicle(fake_carla_module):
+def test_parked_car_replacement_never_lands_on_a_vehicle(fake_carla_module, monkeypatch):
+    monkeypatch.setattr(sc.settings, "REPLACE_MAP_PARKED_CARS", True)     # optional (off by default)
+    monkeypatch.setattr(sc.settings, "REMOVE_PARKED_CARS_IN_DRIVING_LANES", False)
     """A map car where our car starts, and a map car made of two overlapping objects:
     no vehicle is spawned on top of another (that caused collisions at the start)."""
     world = World()
@@ -286,7 +289,8 @@ def test_background_car_goes_around_a_cone_on_the_correct_side(fake_carla_module
     assert car.lane == 1 and car.loc.x < 40.0 - 5.0, (car.lane, car.loc.x)
 
 
-def test_av_never_starts_among_parked_cars(fake_carla_module):
+def test_av_never_starts_among_parked_cars(fake_carla_module, monkeypatch):
+    monkeypatch.setattr(sc.settings, "REMOVE_PARKED_CARS_IN_DRIVING_LANES", False)   # the fallback check
     """CARLA's spawn points ignore the map's parked cars; Town10 has some in the right
     driving lane: the AV must start clear of them (next lane or further on)."""
     world = World()
@@ -302,3 +306,22 @@ def test_av_never_starts_among_parked_cars(fake_carla_module):
     assert abs(start.location.y - 1.75) < 0.01, "the next lane over, right there"
     free = fake.Transform(fake.Location(200.0, 5.25, 0.5))
     assert sim._clear_start(free) is free
+
+
+def test_parked_cars_in_driving_lanes_are_removed_and_nothing_is_spawned(fake_carla_module):
+    """The default: map parked cars standing in a driving lane (where the AV starts and
+    traffic drives) are removed; those at the curb stay; no vehicle is spawned for them."""
+    world = World()
+    sim = sc.CarlaSimulation()
+    sim.world, sim.map = world, Map()
+    world.env = [EnvObject(9300, 0.0, 5.25), EnvObject(9301, 6.0, 5.6),      # in the right lane
+                 EnvObject(9302, 40.0, 8.0), EnvObject(9303, 47.0, 8.0)]     # in the parking lane
+    sim._cache_traffic_controls()
+    sim._park_map_cars()
+    assert world.hidden == {9300, 9301}
+    assert sorted(car.map_object_id for car in sim._parked_cars) == [9302, 9303]
+    assert not sim._parked_actors and not world.vehicles()
+    spawn = fake.Transform(fake.Location(0.0, 5.25, 0.5))
+    assert sim._clear_start(spawn) is spawn                  # the lane is clear now
+    sim._restore_map_cars()
+    assert not world.hidden                                  # shown again after the scenario

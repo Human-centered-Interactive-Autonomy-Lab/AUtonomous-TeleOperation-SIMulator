@@ -65,9 +65,10 @@ def main() -> int:
                       scenario.target_speed_mph, False)
     sim.resume_autonomy()
     world = sim.world
-    say("Map {}: {} parked cars replaced by real parked vehicles, {} left as stand-ins; {} background cars, "
-        "{} pedestrians".format(sim.map.name.split("/")[-1], len(sim._parked_actors), len(sim._parked_cars),
-                                len(sim._npc_cars), len(sim._npc_walkers)))
+    say("Map {}: {} parked cars removed from driving lanes, {} parked at the curb, {} spawned as parked "
+        "vehicles; {} background cars, {} pedestrians".format(
+            sim.map.name.split("/")[-1], getattr(sim, "_parked_removed", 0), len(sim._parked_cars),
+            len(sim._parked_actors), len(sim._npc_cars), len(sim._npc_walkers)))
 
     start = time.monotonic()
     end = start + options.minutes * 60.0
