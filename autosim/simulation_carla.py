@@ -281,6 +281,7 @@ class CarlaSimulation(Simulation):
                       start_stopped: bool) -> None:
         self.scene = scene
         self._load_map(scene.map_name)
+        self._clear_leftovers()
         self._apply_environment(time_of_day, weather, lights)
         self._cache_traffic_controls()
         self.state = VehicleState()
@@ -2341,6 +2342,43 @@ class CarlaSimulation(Simulation):
             world_settings.fixed_delta_seconds = None
             self.world.apply_settings(world_settings)
 
+    def _clear_leftovers(self) -> None:
+        """Start every scenario from a clean world.  The CARLA server keeps every vehicle,
+        pedestrian and sensor until it is restarted: a run that was killed (window or
+        terminal closed, a crash) leaves its AV, traffic and sensors behind -- and the
+        next AV was placed right into them, at the same start point (a growing stack of
+        cars).  Traffic lights and signs are the map's own and stay."""
+        if not settings.CLEAR_LEFTOVER_ACTORS_AT_START:
+            return
+        try:
+            leftovers = [a for a in self.world.get_actors()
+                         if a.type_id.startswith(("vehicle.", "walker.", "controller.", "sensor."))]
+        except RuntimeError:
+            return
+        for actor in leftovers:
+            if actor.type_id.startswith(("controller.ai.walker", "sensor.")):
+                try:
+                    actor.stop()
+                except (AttributeError, RuntimeError):
+                    pass
+        if leftovers:
+            self.client.apply_batch_sync([carla.command.DestroyActor(a) for a in leftovers], False)
+            print("[carla] Removed {} vehicles / pedestrians / sensors left over from earlier runs.".format(
+                len(leftovers)))
+        # Parked cars an earlier run hid and could not show again.
+        try:
+            labels = [getattr(carla.CityObjectLabel, name) for name in ("Car", "Truck", "Bus", "Motorcycle", "Vehicles")
+                      if hasattr(getattr(carla, "CityObjectLabel", None), name)]
+            ids = {item.id for label in labels for item in self.world.get_environment_objects(label)}
+            if ids:
+                self.world.enable_environment_objects(ids, True)
+        except (AttributeError, RuntimeError):
+            pass
+        try:
+            self.world.wait_for_tick()
+        except RuntimeError:
+            pass
+
     def _load_map(self, map_name: Optional[str]) -> None:
         current = _short_map_name(self.world.get_map().name)
         if map_name and _short_map_name(map_name).lower() != current.lower():
@@ -2392,8 +2430,8 @@ class CarlaSimulation(Simulation):
             transform = spawn_points[index]
         transform = self._clear_start(transform)
         ego = self.world.try_spawn_actor(blueprint, transform)
-        if ego is None:   # something is in the way: try slightly higher, then other spawn points
-            for candidate in [carla.Transform(transform.location + carla.Location(z=1.0), transform.rotation)] + spawn_points:
+        if ego is None:   # something is in the way: another free spawn point (never on top of it)
+            for candidate in spawn_points:
                 ego = self.world.try_spawn_actor(blueprint, candidate)
                 if ego is not None:
                     print("[carla] Warning: start position occupied; ego placed elsewhere.")
