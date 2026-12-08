@@ -32,7 +32,7 @@ Event types include: `scenario_start` (with every status value shown),
 details such as call partner or fleet request), `command_executed` (when a
 delayed command actually reached the vehicle), `decision_shown`,
 `alert_shown`, `notification`, `notification_opened`, `mode_change`,
-`task_triggered`, `speech`, `talk_start`/`talk_end`, `collision`,
+`task_triggered`, `speech`, `talk_start`/`talk_end`, `collision` (`other` says what was hit, where it was -- ahead / behind / beside, left / right --, both speeds and what the AV was doing),
 `manual_control_refused`, `map_zoom`, `status_changed`,
 `passenger_dropoff_started`/`passenger_dropoff_complete` (the passenger
 getting out at the end of a trip), `route_complete`, `driving_to_pickup`

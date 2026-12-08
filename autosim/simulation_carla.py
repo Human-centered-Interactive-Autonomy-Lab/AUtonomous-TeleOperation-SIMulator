@@ -228,7 +228,8 @@ class CarlaSimulation(Simulation):
         self.cameras: Dict[str, Any] = {}
         self._frames: Dict[str, Tuple[float, Any]] = {}
         self._frame_lock = threading.Lock()
-        self._collisions: List[str] = []
+        self._collisions: List[Tuple[int, str]] = []     # (other actor id, its type)
+        self._last_contact: Dict[int, float] = {}
         self._tick_count = 0
         self._yielding = False                      # waiting for a pedestrian to pass
         self._road_cache: Dict[str, List[List[Tuple[float, float]]]] = {}
@@ -520,6 +521,9 @@ class CarlaSimulation(Simulation):
                     return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
             if self._yielding:
                 return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
+            if self._imminent_collision() is not None:
+                self.state.waiting_for = "vehicle in the way"
+                return carla.VehicleControl(throttle=0.0, brake=1.0)
             solid = self._solid_ahead()
             if solid is not None and self.curb_after_m is None and \
                     solid < self.state.speed_mps ** 2 / (2.0 * 3.0) + 1.5:
@@ -604,6 +608,10 @@ class CarlaSimulation(Simulation):
         if held is not None:
             self._blocked_since = None
             return held
+        threat = self._imminent_collision()
+        if threat is not None:
+            self.state.waiting_for = "vehicle in the way"
+            return carla.VehicleControl(throttle=0.0, brake=1.0)       # about to collide: brake now
         solid = self._solid_ahead(vehicles=False)
         if solid is not None and self.state.speed_mps > 0.5 and solid < self.state.speed_mps ** 2 / (2.0 * 7.0) + 0.5:
             self.state.waiting_for = "obstacle"
@@ -636,6 +644,66 @@ class CarlaSimulation(Simulation):
                 else settings.FOLLOW_MIN_GAP_METERS
             kmh = min(kmh, 3.6 * _following_speed(gap, lead_speed, self.state.speed_mps, room))
         self.agent.set_target_speed(max(0.0, kmh))
+
+    def _imminent_collision(self, horizon: float = 1.2) -> Optional[Any]:
+        """A vehicle we would collide with within ``horizon`` seconds (both going on as they
+        are: the AV along its planned path, the other straight on) that braking can still
+        avoid -- not one closing in from behind.  A safety net for whatever the other checks
+        missed (a car cutting in, a car running a light...)."""
+        if self.route is None or self.ego is None:
+            return None
+        transform = self.ego.get_transform()
+        here, forward = transform.location, transform.get_forward_vector()
+        speed = self.state.speed_mps
+        extent = self.ego.bounding_box.extent
+        waypoints = self.route.waypoints
+        index = min(self.route_index, len(waypoints) - 1)
+        shift = self.lane_offset * (waypoints[index].lane_width or 3.5) + self._agent_offset
+
+        def our_position(t: float):
+            if speed < 0.2:
+                return here.x, here.y, transform.rotation.yaw
+            ahead = self.route.index_at(self.state.route_traveled_m + speed * t)
+            point = waypoints[min(ahead, len(waypoints) - 1)].transform
+            right = point.get_right_vector()
+            # (blend from where we are: lane changes / curb offsets are still under way)
+            weight = min(1.0, t / 1.0)
+            x = point.location.x + right.x * shift
+            y = point.location.y + right.y * shift
+            return (here.x + forward.x * speed * t) * (1 - weight) + x * weight, \
+                (here.y + forward.y * speed * t) * (1 - weight) + y * weight, point.rotation.yaw
+
+        def circles(x, y, yaw, box):
+            h = math.radians(yaw)
+            step = max(0.0, box.x - box.y)
+            return [(x + math.cos(h) * d, y + math.sin(h) * d) for d in (-step, 0.0, step)], box.y + 0.15
+
+        times = [0.2 * k for k in range(1, int(horizon / 0.2) + 1)]
+        ours = [our_position(t) for t in times]
+        for other in self.world.get_actors().filter("vehicle.*"):
+            if other.id == self.ego.id:
+                continue
+            try:
+                location = other.get_location()
+                if location.distance(here) > 35.0:
+                    continue
+                offset = location - here
+                if offset.x * forward.x + offset.y * forward.y < -extent.x:
+                    continue                       # behind us: braking would not help
+                velocity = other.get_velocity()
+                yaw = other.get_transform().rotation.yaw
+                box = other.bounding_box.extent
+            except RuntimeError:
+                continue
+            if speed < 0.2 and math.hypot(velocity.x, velocity.y) < 0.2:
+                continue
+            for t, (x, y, our_yaw) in zip(times, ours):
+                our_circles, our_radius = circles(x, y, our_yaw, extent)
+                their_circles, their_radius = circles(location.x + velocity.x * t, location.y + velocity.y * t, yaw, box)
+                if any(math.hypot(a[0] - b[0], a[1] - b[1]) < our_radius + their_radius
+                       for a in our_circles for b in their_circles):
+                    return other
+        return None
 
     def _lead_vehicle(self, reach: float = 50.0) -> Optional[Tuple[float, float, Any]]:
         """(gap in metres bumper to bumper, its speed along our way, vehicle) for the nearest
@@ -3343,11 +3411,39 @@ class CarlaSimulation(Simulation):
             return None
         return distance
 
+    def _describe_collision(self, other_id: int, other_type: str) -> str:
+        """E.g. "vehicle.audi.a2 behind-left, it 9 mph / AV 0 mph (AV: autonomous, waiting for: traffic, lane +1)"."""
+        text = other_type
+        try:
+            other = self.world.get_actor(other_id)
+            transform = self.ego.get_transform()
+            if other is not None:
+                offset = other.get_location() - transform.location
+                forward, right = transform.get_forward_vector(), transform.get_right_vector()
+                along = offset.x * forward.x + offset.y * forward.y
+                side = offset.x * right.x + offset.y * right.y
+                where = ("ahead" if along > 1.5 else "behind" if along < -1.5 else "beside")
+                if abs(side) > 1.0:
+                    where += "-right" if side > 0 else "-left"
+                velocity = other.get_velocity()
+                text += " {}, it {:.0f} mph / AV {:.0f} mph".format(
+                    where, math.hypot(velocity.x, velocity.y) / MPH_TO_MPS, self.state.speed_mph)
+        except (RuntimeError, AttributeError):
+            pass
+        return "{} (AV: {}, waiting for: {}, lane {:+d})".format(
+            text, self.mode, self.state.waiting_for or "-", self.lane_offset)
+
     def _on_collision(self, event) -> None:
         """Runs on CARLA's thread.  A passenger brushing the car while getting out or in is not a collision."""
-        if event.other_actor.id in self._passenger_ids():
+        other = event.other_actor
+        if other.id in self._passenger_ids():
             return
-        self._collisions.append(event.other_actor.type_id)
+        now = time.monotonic()
+        if now - self._last_contact.get(other.id, -99.0) < 2.0:
+            self._last_contact[other.id] = now       # the same contact (CARLA reports every frame)
+            return
+        self._last_contact[other.id] = now
+        self._collisions.append((other.id, other.type_id))
 
     def _spawn_traffic(self, vehicles: int, walkers: int) -> None:
         """Background traffic driven by CARLA's Traffic Manager and walker AI."""
@@ -3415,10 +3511,21 @@ class CarlaSimulation(Simulation):
             if car is None:
                 continue
             car.set_autopilot(True, self._traffic_manager.get_port())
-            for setting, value in (("auto_lane_change", True), ("update_vehicle_lights", True)):
+            # The rules of the road, explicitly: obey every light and sign, never ignore other
+            # vehicles (the AV included) or pedestrians, and no lane changes of their own --
+            # the Traffic Manager decides those without regard to the AV and cut into it.
+            # (AUTOSIM itself moves a stuck car over, only into a lane checked to be free.)
+            for setting, value in (("ignore_lights_percentage", 0.0), ("ignore_signs_percentage", 0.0),
+                                   ("ignore_vehicles_percentage", 0.0), ("ignore_walkers_percentage", 0.0),
+                                   ("auto_lane_change", settings.NPC_LANE_CHANGES),
+                                   ("random_left_lanechange_percentage", 0.0),
+                                   ("random_right_lanechange_percentage", 0.0),
+                                   ("keep_right_rule_percentage", 0.0),
+                                   ("distance_to_leading_vehicle", settings.NPC_FOLLOW_DISTANCE_METERS),
+                                   ("update_vehicle_lights", True)):
                 try:
-                    getattr(self._traffic_manager, setting)(car, value)    # pass stopped cars; lights at night
-                except (AttributeError, RuntimeError):
+                    getattr(self._traffic_manager, setting)(car, value)
+                except (AttributeError, RuntimeError, TypeError):
                     pass
             self.spawned.append(car)
             self._npc_cars.append(car)
@@ -3602,7 +3709,9 @@ class CarlaSimulation(Simulation):
             state.route_length_m = self.route.end_distance
         while self._collisions:
             state.collision_count += 1
-            state.last_collision_with = self._collisions.pop(0)
+            other_id, other_type = self._collisions.pop(0)
+            state.last_collision_with = self._describe_collision(other_id, other_type)
+            print("[carla] COLLISION: {}".format(state.last_collision_with))
             if self.mode not in (DrivingMode.MANUAL, DrivingMode.EMERGENCY_STOP, DrivingMode.DROPPING_OFF,
                                  DrivingMode.PICKING_UP):
                 self.soft_stop("")
