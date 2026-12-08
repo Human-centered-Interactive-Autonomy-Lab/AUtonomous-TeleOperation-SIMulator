@@ -284,3 +284,21 @@ def test_background_car_goes_around_a_cone_on_the_correct_side(fake_carla_module
         if sim._tick_count % 2 == 0:
             sim._keep_traffic_off_obstacles()
     assert car.lane == 1 and car.loc.x < 40.0 - 5.0, (car.lane, car.loc.x)
+
+
+def test_av_never_starts_among_parked_cars(fake_carla_module):
+    """CARLA's spawn points ignore the map's parked cars; Town10 has some in the right
+    driving lane: the AV must start clear of them (next lane or further on)."""
+    world = World()
+    sim = sc.CarlaSimulation()
+    sim.world, sim.map = world, Map()
+    world.env = [EnvObject(9200 + i, x, 5.25) for i, x in enumerate((-12.0, -6.0, 0.0, 6.0, 12.0))]
+    sim._cache_traffic_controls()
+    spawn = fake.Transform(fake.Location(0.0, 5.25, 0.5))
+    start = sim._clear_start(spawn)
+    for car in sim._parked_cars:            # none in its lane within 3 m of its bumpers
+        spot = car.get_location()
+        assert abs(spot.y - start.location.y) > 2.6 or abs(spot.x - start.location.x) > 2.3 + 2.4 + 3.0 - 1e-6
+    assert abs(start.location.y - 1.75) < 0.01, "the next lane over, right there"
+    free = fake.Transform(fake.Location(200.0, 5.25, 0.5))
+    assert sim._clear_start(free) is free
