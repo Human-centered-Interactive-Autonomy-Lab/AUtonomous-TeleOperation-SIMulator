@@ -219,6 +219,7 @@ class CarlaSimulation(Simulation):
         self._curb_offset: Optional[float] = None   # pulling over: how far right of the lane centre the curb stop is
         self._curb_offset_for = 0.0                 # ... for this stop point (route_m)
         self._creep_m = 0.0                         # rolled on past the stop point to reach the curb
+        self._searching_curb = False                # the curb is taken here: driving on to find a spot
         self._turn_lane_wait_since: Optional[float] = None   # waiting to get into the lane for a turn
         self._agent_offset = 0.0                    # the offset BasicAgent follows now
         self._pull_over_started_m = 0.0             # where the search for a curb spot began
@@ -443,6 +444,8 @@ class CarlaSimulation(Simulation):
                     self.pull_over_end_m = self.state.route_traveled_m + 15.0
                     self._extend_route_to(self.pull_over_end_m + 10.0)
                 self._check_curb_spot()
+                if self._searching_curb:
+                    self.state.waiting_for = "free spot at the curb"
                 if self._curb_offset is not None and self._curb_offset_for != self.pull_over_end_m:
                     self._curb_offset = self._curb_offset_at(self.pull_over_end_m)   # the spot moved on
                     self._curb_offset_for = self.pull_over_end_m
@@ -1939,6 +1942,7 @@ class CarlaSimulation(Simulation):
         traveled, half_length = self.state.route_traveled_m, self.ego.bounding_box.extent.x
         self.pull_over_end_m = traveled + settings.PULL_OVER_DISTANCE_METERS
         self._pull_over_started_m = traveled
+        self._searching_curb = False
         self.curb_after_m = None
         # Never stop in (or drift to the curb inside) an intersection: if one lies in
         # the stretch ahead, or the car is in one, drive through it normally first.
@@ -2018,9 +2022,11 @@ class CarlaSimulation(Simulation):
         ego_lateral = self.lane_offset * waypoint.lane_width     # measured from our lane's centre line
         half = self.ego.bounding_box.extent.x
         candidates = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
+        traffic = {car.id for car in self._npc_cars}      # waiting in traffic, not parked: it will move on
         for vehicle in self.world.get_actors().filter("vehicle.*"):
             velocity = vehicle.get_velocity()
-            if vehicle.id != self.ego.id and math.hypot(velocity.x, velocity.y) < 1.0 and vehicle not in candidates:
+            if vehicle.id != self.ego.id and vehicle.id not in traffic and \
+                    math.hypot(velocity.x, velocity.y) < 1.0 and vehicle not in candidates:
                 candidates.append(vehicle)
         candidates += self._parked_near(ego, reach + 15.0)
         best = None
@@ -2074,6 +2080,7 @@ class CarlaSimulation(Simulation):
                 break
         if found:
             print("[carla] Curb spot taken; pulling forward {:.0f} m to a free one.".format(candidate - old))
+            self._searching_curb = False
             self.pull_over_end_m = candidate
         elif obstacle is not None and candidate > limit:
             # Something standing in our lane before any free spot: stop in the lane short of it.
@@ -2081,13 +2088,11 @@ class CarlaSimulation(Simulation):
             self.pull_over_end_m = max(self.state.route_traveled_m, obstacle[0])
             self._curb_offset = None
             self.soft_stop("No free spot to pull over before the obstacle ahead")
-        elif candidate - self._pull_over_started_m > settings.CURB_SPOT_GIVE_UP_METERS:
-            print("[carla] No free curb spot within {:.0f} m; asking the operator.".format(settings.CURB_SPOT_GIVE_UP_METERS))
-            self._curb_offset = None
-            self.soft_stop("No free spot to pull over within {:.0f} m".format(settings.CURB_SPOT_GIVE_UP_METERS))
         else:
-            if old == self.pull_over_end_m:
-                print("[carla] Curb taken (parked cars); driving on in the lane to look for a free spot.")
+            if old == self.pull_over_end_m and not self._searching_curb:
+                print("[carla] Curb taken (parked cars); driving on to look for a free spot (never stopping "
+                      "in the street).")
+            self._searching_curb = True
             self.pull_over_end_m = candidate          # keep driving in the lane; look again from there
 
     def _curb_spot_free(self, route_m: float) -> bool:
@@ -2104,12 +2109,10 @@ class CarlaSimulation(Simulation):
         forward, right = lane.transform.get_forward_vector(), lane.transform.get_right_vector()
         shift = route_m - self.route.cumulative[index]            # exactly at route_m, not the nearest point
         center = lane.transform.location + carla.Location(forward.x * shift, forward.y * shift, 0.0)
-        edge = lane.lane_width / 2.0 + 2.0     # also cars just beside the lane (we would be double-parked)
-        beside = lane.get_right_lane()
-        if beside is not None and beside.lane_type in (carla.LaneType.Shoulder, carla.LaneType.Parking):
-            edge += beside.lane_width
+        edge = self._curb_edge(lane) + 1.5     # the curb strip, and cars just beside it (no double parking)
         passengers = self._passenger_ids()
-        actors = [a for a in self.world.get_actors().filter("vehicle.*") if a.id != self.ego.id]
+        traffic = {car.id for car in self._npc_cars}
+        actors = [a for a in self.world.get_actors().filter("vehicle.*") if a.id != self.ego.id and a.id not in traffic]
         actors += [a for a in self.world.get_actors().filter("walker.pedestrian.*") if a.id not in passengers]
         actors += [a for a in self.spawned if a.id in self.scene_actor_ids and a not in actors]
         actors += self._parked_near(center, 15.0)
@@ -2148,6 +2151,13 @@ class CarlaSimulation(Simulation):
             return
         self._curb_pending = False
         self._curb_offset = self._curb_offset_at(self.pull_over_end_m)   # steered to only near the spot
+        try:
+            waypoint = self.route.waypoints[min(self.route.index_at(self.pull_over_end_m), len(self.route.waypoints) - 1)]
+            lane = _lanes_over(waypoint, self.lane_offset, driving_only=True) or waypoint
+            print("[carla] In the curb lane; road here (to the right): {} -> {:.1f} m over to the curb.".format(
+                self._road_layout(lane), self._curb_offset))
+        except (RuntimeError, AttributeError, IndexError):
+            pass
         # Just got into the curb lane (it may have taken a while): leave room to finish that
         # lane change and then steer over to the curb gently, before stopping.
         room = self.state.route_traveled_m + LANE_CHANGE_SKIP_METERS + self._curb_approach_m()
@@ -2166,7 +2176,7 @@ class CarlaSimulation(Simulation):
         _, lateral, index = self.route.project(ego.x, ego.y, near_index=self.route_index)
         width = self.route.waypoints[index].lane_width or 3.5
         short = self._curb_offset - (lateral - self.lane_offset * width)
-        if short <= 0.35 or self._creep_m >= 8.0 or not self._curb_spot_free(self.pull_over_end_m + 2.0):
+        if short <= 0.35 or self._creep_m >= 20.0 or not self._curb_spot_free(self.pull_over_end_m + 2.0):
             return False
         self.pull_over_end_m += 2.0
         self._creep_m += 2.0
@@ -2187,14 +2197,34 @@ class CarlaSimulation(Simulation):
         index = self.route.index_at(route_m)
         waypoint = self.route.waypoints[min(index, len(self.route.waypoints) - 1)]
         lane = _lanes_over(waypoint, self.lane_offset, driving_only=True) or waypoint
+        return max(0.0, self._curb_edge(lane) - self.ego.bounding_box.extent.y - settings.PULL_OVER_EDGE_MARGIN_METERS)
+
+    def _curb_edge(self, lane) -> float:
+        """Metres from ``lane``'s centre to the curb: past every lane at the road's edge that
+        is not for traffic (shoulder, parking, border, bike lane...) up to the sidewalk."""
+        edge_types = {getattr(carla.LaneType, name) for name in
+                      ("Shoulder", "Parking", "Border", "Biking", "Curb", "Restricted", "Stop")
+                      if hasattr(carla.LaneType, name)}
         edge = lane.lane_width / 2.0
         right = lane.get_right_lane()
-        for _ in range(3):                       # shoulder / parking lane(s) up to the curb
-            if right is None or right.lane_type not in (carla.LaneType.Shoulder, carla.LaneType.Parking):
+        for _ in range(5):
+            if right is None or right.lane_type not in edge_types or (right.lane_id > 0) != (lane.lane_id > 0):
                 break
             edge += right.lane_width
             right = right.get_right_lane()
-        return max(0.0, edge - self.ego.bounding_box.extent.y - settings.PULL_OVER_EDGE_MARGIN_METERS)
+        return edge
+
+    def _road_layout(self, lane) -> str:
+        """E.g. "driving 3.2 m | parking 2.4 m | sidewalk" (from our lane to the right), for the console."""
+        parts, current = [], lane
+        for _ in range(6):
+            if current is None:
+                break
+            parts.append("{} {:.1f} m".format(str(current.lane_type).split(".")[-1].lower(), current.lane_width))
+            if (current.lane_id > 0) != (lane.lane_id > 0):
+                break
+            current = current.get_right_lane()
+        return " | ".join(parts)
 
     def change_lane(self, direction: str) -> bool:
         if self.ego is None or self.mode == DrivingMode.MANUAL:
