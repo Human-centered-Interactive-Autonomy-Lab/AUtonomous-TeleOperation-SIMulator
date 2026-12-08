@@ -739,7 +739,9 @@ class CarlaSimulation(Simulation):
                 pass
         self._junctions_route = None
         self._junction_asked = None
+        self._restore_map_cars()                            # (a previous scenario's, if any)
         self._parked_cars = self._find_parked_cars()
+        self._clear_parked_cars_from_lanes()
         print("[carla] Traffic rules: {} stop signs, {} traffic lights, {} parked cars on this map.".format(
             len(self._stop_signs), len(self._light_locations), len(self._parked_cars)))
 
@@ -799,6 +801,49 @@ class CarlaSimulation(Simulation):
 
     def _is_parked_car(self, actor) -> bool:
         return actor.id < 0 or actor.id in self._parked_actor_ids
+
+    def _clear_parked_cars_from_lanes(self) -> None:
+        """Remove (for this scenario) the map's parked cars that stand in or stick into a
+        driving lane.  CARLA's spawn points, its Traffic Manager and BasicAgent all ignore
+        these scenery cars: the AV and the background traffic were placed into them and
+        drove into them.  Parked cars at the curb / in parking lanes stay (scenery the
+        AV's own checks see, e.g. when pulling over)."""
+        self._parked_removed = 0
+        if not settings.REMOVE_PARKED_CARS_IN_DRIVING_LANES or not self._parked_cars:
+            return
+        in_lane, kept = [], []
+        for car in self._parked_cars:
+            location = car.get_location()
+            try:
+                lane = self.map.get_waypoint(location)            # nearest driving lane
+            except RuntimeError:
+                lane = None
+            if lane is None:
+                kept.append(car)
+                continue
+            right = lane.transform.get_right_vector()
+            centre = lane.transform.location
+            lateral = abs((location.x - centre.x) * right.x + (location.y - centre.y) * right.y)
+            yaw = math.radians(car.get_transform().rotation.yaw - lane.transform.rotation.yaw)
+            extent = car.bounding_box.extent
+            half_width = abs(math.sin(yaw)) * extent.x + abs(math.cos(yaw)) * extent.y
+            if lateral - half_width < lane.lane_width / 2.0 - 0.3:
+                in_lane.append(car)                               # more than 0.3 m into the lane
+            else:
+                kept.append(car)
+        if not in_lane:
+            return
+        ids = {car.map_object_id for car in in_lane} | {i for car in in_lane for i in car.twins}
+        try:
+            self.world.enable_environment_objects(ids, False)
+        except (AttributeError, RuntimeError) as error:
+            print("[carla] Could not remove parked cars from the driving lanes ({}).".format(error))
+            return
+        self._hidden_map_cars |= ids
+        self._parked_removed = len(in_lane)
+        self._parked_cars = kept
+        print("[carla] Removed {} of the map's parked cars standing in driving lanes (they block "
+              "traffic); {} parked at the curb stay.".format(len(in_lane), len(kept)))
 
     def _park_map_cars(self) -> None:
         """Replace the map's parked cars (scenery objects, invisible to CARLA's BasicAgent,
