@@ -408,8 +408,11 @@ def install():
 
 
 def outline_gap(a, b):
-    """Smallest distance between two car outlines (3 circles each along the car)."""
+    """Smallest distance between two car outlines (3 circles each along the car).
+    Works for actors and for the AV's stand-ins of the map's parked cars."""
     def circles(car):
-        h = math.radians(car.yaw)
-        return [(car.loc.x + math.cos(h) * d, car.loc.y + math.sin(h) * d) for d in (-1.4, 0.0, 1.4)]
+        transform = car.get_transform()
+        h = math.radians(transform.rotation.yaw)
+        loc = transform.location
+        return [(loc.x + math.cos(h) * d, loc.y + math.sin(h) * d) for d in (-1.4, 0.0, 1.4)]
     return min(math.hypot(ax - bx, ay - by) - 2.0 for ax, ay in circles(a) for bx, by in circles(b))

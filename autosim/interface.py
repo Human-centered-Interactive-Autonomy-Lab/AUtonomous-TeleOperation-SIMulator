@@ -75,6 +75,8 @@ class Hotspot:
         self.layer = layer          # higher layers (dialogs) get clicks first
 
 
+MIN_WIDTH, MIN_HEIGHT = 1024, 700      # smaller: controls no longer fit
+
 class OperatorInterface:
     """Owns the window; draws a session and turns clicks into session calls."""
 
@@ -154,7 +156,8 @@ class OperatorInterface:
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 self._close_overlays(session)
             if event.type == pygame.VIDEORESIZE:
-                self.screen = pygame.display.set_mode((max(640, event.w), max(400, event.h)), pygame.RESIZABLE)
+                self.screen = pygame.display.set_mode((max(MIN_WIDTH, event.w), max(MIN_HEIGHT, event.h)),
+                                                      pygame.RESIZABLE)
                 self.resize(self.screen.get_size())
             if event.type == pygame.MOUSEMOTION:
                 self._hover = event.pos
@@ -195,6 +198,8 @@ class OperatorInterface:
     # =====================================================================
 
     def draw(self, session: ScenarioSession, video_link: VideoLink) -> None:
+        if session.call_partner and self.open_dialog != "call":
+            actions.hang_up(session)      # its window was replaced / closed: the call ends (and is logged)
         self._hotspots = []
         self.screen.fill(C["background"])
         now = time.monotonic()
@@ -699,7 +704,9 @@ class OperatorInterface:
     def _draw_dialog(self, session: ScenarioSession, name: str) -> None:
         dialog = actions.DIALOGS[name]
         options = actions.dialog_options(name, session)
-        body_lines = dialog.text(session).split("\n") if dialog.text else []
+        width = int(self.screen.get_width() * 0.24) - 40
+        body_lines = [part for line in (dialog.text(session).split("\n") if dialog.text else [])
+                      for part in (self._wrap(line, "normal", width) or [""])]
         box = self._overlay_box(0.24, len(options) + len(body_lines) + 1, "status")
 
         def close() -> None:
@@ -812,6 +819,8 @@ class OperatorInterface:
             if result in actions.DIALOGS:
                 self.open_dialog = result
         release = (lambda: action.release(session)) if action.kind == "hold" and action.release else None
+        if font == "title" and self.fonts["title"].size(action.label)[0] > rect.width - 16:
+            font = "normal"                      # a narrow window: the whole label, a bit smaller
         self._button(rect, action.label, "toggled" if toggled else action.style, press if enabled else (lambda: None),
                      release, font=font, enabled=enabled)
 
@@ -843,6 +852,11 @@ class OperatorInterface:
         on_color = style not in ("normal", "link")          # red / orange / green buttons
         text_color = (C["text_warning"] if highlighted else C["text_on_color"] if on_color and enabled
                       else C["button_text"] if enabled else C["text_dim"])
+        for smaller in ("normal", "small"):        # rather a smaller font than a cut-off label
+            if self.fonts[font].size(label)[0] <= rect.width - 16 or font == "small":
+                break
+            if smaller in self.fonts and smaller != font:
+                font = smaller
         text = self._fit_text(label, font, rect.width - 16)
         if align == "left":
             self._blit_text(text, font, text_color, (rect.x + 10, rect.centery), anchor="midleft")

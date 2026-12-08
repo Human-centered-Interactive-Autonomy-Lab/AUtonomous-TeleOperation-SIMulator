@@ -180,6 +180,10 @@ class ScenarioSession:
     def end(self) -> Dict[str, Any]:
         """Finish the scenario; returns the summary row for the data file."""
         self._call_tasks("on_end")
+        if self.call_partner:
+            self.record_action("hang_up", partner=self.call_partner, reason="scenario ended")
+            self.call_partner = ""
+        self.stop_talking()
         duration = self.elapsed
         self.log("scenario_end", duration_s=round(duration, 2))
         first_label, first_time = self.first_action
@@ -463,6 +467,8 @@ class ScenarioSession:
         if state.mode != self._last_mode:
             old = self._last_mode
             self._last_mode = state.mode
+            if old == DrivingMode.ROUTE_COMPLETE:
+                self.remove_alert(settings.FLEET_ASSISTANCE_ALERT_TEXT)    # no longer waiting for the fleet
             self.log("mode_change", old=old, new=state.mode, reason=state.stop_reason)
             # The AV stopped by itself (obstacle, collision): tell the operator why.
             # Stops requested by task logic come with their own alert/question.
