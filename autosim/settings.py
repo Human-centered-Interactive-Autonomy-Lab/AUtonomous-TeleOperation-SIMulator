@@ -282,6 +282,8 @@ STOP_SIGN_WAIT_SECONDS: float = 2.0        # standing still at the stop line bef
 STOP_SIGN_DECELERATION_MPS2: float = 2.0   # gentle approach to the stop line
 STOP_LINE_SETBACK_METERS: float = 1.5      # stop this far before the intersection begins
 INTERSECTION_LOOKAHEAD_METERS: float = 35.0
+CURVE_LATERAL_ACCEL_MPS2: float = 2.0    # turns / bends: at most this sideways (a 90-degree city turn ~9 mph)
+CURVE_DECEL_MPS2: float = 1.5           # slow down for a bend this gently
 INTERSECTION_APPROACH_SPEED_MPH: float = 12.0   # into intersections without lights
 YIELD_GAP_SECONDS: float = 2.0             # time to spare between us and another car where our paths cross
 YIELD_WATCH_METERS: float = 90.0           # look this far up the other roads (fast cross traffic)
@@ -301,6 +303,7 @@ LANE_CHANGE_TIME_GAP_SECONDS: float = 3.0      # time a car behind needs to catc
 # next lane in our direction (left first), then go back to the route's lane.
 OVERTAKE_STOPPED_VEHICLES: bool = True
 OVERTAKE_AFTER_SECONDS: float = 3.0
+TURN_LANE_WAIT_SECONDS: float = 15.0     # cannot get into a turn's lane: take this lane's way instead
 # Following traffic (AV mode): smooth, like a careful driver -- no brake-and-go.
 FOLLOW_TIME_GAP_SECONDS: float = 1.6     # time gap to the car ahead
 FOLLOW_MIN_GAP_METERS: float = 3.0       # bumper to bumper when stopped behind it
@@ -316,7 +319,7 @@ CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors 
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)
 REMOVE_PARKED_CARS_IN_DRIVING_LANES: bool = True   # map parked cars standing in a lane are removed
 START_CLEARANCE_METERS: float = 3.0           # the AV starts at least this far from a parked car
-CURB_SPOT_ENTRY_METERS: float = 8.0            # plus this much free behind it, to drive into it
+CURB_SPOT_ENTRY_METERS: float = 11.0           # plus this much free behind it, to drive into it
 CURB_APPROACH_METERS: float = 10.0             # steer to the curb only this close to the spot
 CURB_SPOT_GIVE_UP_METERS: float = 300.0        # no free spot within this: ask the operator
 CURB_SEARCH_SPEED_MPH: float = 15.0           # driving on in the lane, looking for a free spot
@@ -341,6 +344,7 @@ NPC_PEDESTRIAN_IDLE_SECONDS: float = 10.0        # then a background pedestrian 
 # AV stops and asks the operator for help.  Red lights and queues (the car
 # ahead is itself waiting at a light or behind another car) are waited out.
 AV_BLOCKED_ASK_SECONDS: float = 30.0
+AV_QUEUE_ASK_SECONDS: float = 90.0     # queued in traffic that does not move: then ask too
 
 # Controlled ("soft") stop used by task logic, and the emergency stop.
 SOFT_STOP_BRAKE: float = 0.5
@@ -352,7 +356,7 @@ EMERGENCY_STOP_BRAKE: float = 1.0
 PULL_OVER_SPEED_MPH: float = 6.0
 PULL_OVER_DISTANCE_METERS: float = 18.0
 PULL_OVER_MIN_DISTANCE_METERS: float = 6.0     # shortest pull-over (obstacle close ahead)
-PULL_OVER_EDGE_MARGIN_METERS: float = 0.4    # gap kept to the lane edge
+PULL_OVER_EDGE_MARGIN_METERS: float = 0.3    # pulled over: gap kept to the curb (road edge)
 
 # End of the route: start pulling over this far before the end (but only
 # after the last junction), so the car reaches the curb of the rightmost lane

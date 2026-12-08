@@ -209,6 +209,8 @@ def _reroute_to(index: int) -> Handler:
         if index < 0:
             session.record_action("reroute", alternate="turn_around")
             session.perform_outcome("reroute:turnaround")
+            if not session.manual_control_active:
+                session.feedback("Turning around when the road is clear.")
             return
         session.record_action("reroute", alternate=index + 1)
         session.perform_outcome("reroute:{}".format(index + 1))
@@ -301,7 +303,7 @@ DIALOGS: Dict[str, Dialog] = {
     # Options filled in at run time from the scene's alternate routes.
     "reroute": Dialog("Choose a route", []),
     # Drawn specially by the interface (full sensor list).
-    "detailed_status": Dialog("Detailed status", [DialogOption("Close", _close)]),
+    "detailed_status": Dialog("Detailed status", []),    # closed with its X or Esc
 }
 
 DYNAMIC_DIALOG_OPTIONS: Dict[str, Callable] = {"reroute": _reroute_options}

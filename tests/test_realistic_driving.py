@@ -76,6 +76,8 @@ def run(sim, world, ego, clock, seconds, until=None):
             if car is not ego:
                 car.step(DT)
                 closest = min(closest, outline_gap(ego, car))
+        for car in sim._parked_cars:            # the map's parked cars (stand-ins) count too
+            closest = min(closest, outline_gap(ego, car))
         if sim._tick_count % 2 == 0:
             sim._referee_intersection()
             sim._keep_traffic_off_obstacles()
@@ -104,7 +106,8 @@ def test_pull_over_beside_a_parked_row_only_into_a_free_gap(fake_carla_module):
     assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
     assert closest > 0.5, closest
     assert 65 + 2.3 < ego.loc.x - 2.3 and ego.loc.x + 2.3 < 100 - 2.3, ego.loc.x
-    assert ego.loc.y > 6.0, "at the curb"
+    curb = 5.25 + 1.75 + 2.5                        # right lane + the parking lane: the curb at y = 9.5
+    assert curb - 1.0 - 0.6 < ego.loc.y < curb - 1.0, ("right at the curb, not in the lane", ego.loc.y)
 
 
 def test_pull_over_with_the_curb_full_drives_on_and_stops_after_the_row(fake_carla_module):
@@ -344,3 +347,45 @@ def test_leftovers_of_killed_runs_are_cleared_at_start(fake_carla_module):
     sim._clear_leftovers()
     assert not [a for a in world.actors if a.is_alive]
     assert not world.hidden
+
+
+class TurnLaneWaypoint:
+    """Two eastbound lanes into an intersection at x = 40..50: from the right lane (-2)
+    one can go straight or right, from the left lane (-1) straight or left (like Town10)."""
+
+    def __init__(self, lane, x, path="", k=0):
+        self.lane_id, self.x, self.path, self.k = lane, x, path, k
+        self.lane_type, self.lane_width = "driving", 3.5
+        self.is_junction = path in ("left", "right") and k < 5 or (path == "straight" and 40 <= x <= 50)
+        if path in ("left", "right") and k >= 5:
+            yaw = -90.0 if path == "left" else 90.0
+        elif path in ("left", "right"):
+            yaw = (-90.0 if path == "left" else 90.0) * (k + 1) / 6.0
+        else:
+            yaw = 0.0
+        y = {-1: 1.75, -2: 5.25}[lane]
+        self.transform = fake.Transform(fake.Location(x, y), fake.Rotation(yaw=yaw))
+
+    def next(self, d):
+        if self.path in ("left", "right"):
+            return [TurnLaneWaypoint(self.lane_id, self.x, self.path, self.k + 1)]
+        if self.x + d >= 40 and self.x < 40 and not self.path:
+            other = "right" if self.lane_id == -2 else "left"
+            return [TurnLaneWaypoint(self.lane_id, self.x + d, "straight"), TurnLaneWaypoint(self.lane_id, self.x, other, 0)]
+        return [TurnLaneWaypoint(self.lane_id, self.x + d, self.path)]
+
+    def get_left_lane(self):
+        return TurnLaneWaypoint(-1, self.x) if self.lane_id == -2 else None
+
+    def get_right_lane(self):
+        return TurnLaneWaypoint(-2, self.x) if self.lane_id == -1 else None
+
+
+def test_detour_turn_uses_the_lane_that_has_the_turn():
+    sim = sc.CarlaSimulation()
+    spec = sc.RouteSpec({"length_m": 120})
+    for start_lane, turn, expect_lanes in ((-2, "left", -1), (-2, "right", 0), (-1, "right", 1), (-1, "left", 0)):
+        waypoints, lanes = sim._turn_route(TurnLaneWaypoint(start_lane, 0.0), spec, turn)
+        change = sc._first_junction_turn(waypoints)
+        assert lanes == expect_lanes, (start_lane, turn, lanes)
+        assert change is not None and (change < -30 if turn == "left" else change > 30), (start_lane, turn, change)

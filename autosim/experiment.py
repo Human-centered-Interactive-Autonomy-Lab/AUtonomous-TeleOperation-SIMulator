@@ -112,7 +112,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
 def parse_window_size(text: str):
     try:
         width, height = (int(part) for part in text.lower().split("x"))
-        return width, height
+        from .interface import MIN_WIDTH, MIN_HEIGHT
+        if width < MIN_WIDTH or height < MIN_HEIGHT:
+            print("[experiment] Window {}x{} is too small for all controls; using {}x{}.".format(
+                width, height, max(width, MIN_WIDTH), max(height, MIN_HEIGHT)))
+        return max(width, MIN_WIDTH), max(height, MIN_HEIGHT)
     except ValueError:
         raise SystemExit("--window-size must look like 1600x900, got '{}'".format(text))
 
