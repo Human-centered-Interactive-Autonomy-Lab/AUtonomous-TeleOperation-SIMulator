@@ -468,3 +468,19 @@ def test_one_collision_per_contact_with_a_description(fake_carla_module):
     sim._update_state()
     assert sim.state.collision_count == 1
     assert "behind" in sim.state.last_collision_with and "mph" in sim.state.last_collision_with
+
+
+def test_pull_over_with_a_queue_of_traffic_ahead_ends_at_the_curb(fake_carla_module):
+    """Pull Over pressed with cars waiting ahead in our lane (e.g. at a red light): they are
+    traffic, not an obstacle -- the AV still gets to the curb, it does not stop in the lane."""
+    clock = fake_carla_module
+    queue = [(-2, x, 0.0) for x in (40.0, 46.0, 52.0, 58.0)]
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, npcs=queue)
+    for car in sim._npc_cars:
+        car.cruise = 0.0
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    closest = run(sim, world, ego, clock, 60.0, until=lambda: sim.mode != DrivingMode.PULLING_OVER)
+    assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
+    assert closest > 0.5, closest
+    assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb, not in the lane", ego.loc.y)
