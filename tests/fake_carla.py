@@ -134,8 +134,14 @@ class Blueprint:
 
     def get_attribute(self, name):
         value = self.attributes[name]
-        return types.SimpleNamespace(as_str=lambda: value, as_int=lambda: int(value),
-                                     recommended_values=[value])
+        number = name in ("number_of_wheels",)        # like CARLA: an int attribute
+
+        def as_str():
+            if number:
+                raise RuntimeError("{}: bad attribute cast: cannot convert to String".format(name))
+            return value
+        return types.SimpleNamespace(as_str=as_str, as_int=lambda: int(value),
+                                     recommended_values=[value] if name == "color" else [])
 
 
 class Library:

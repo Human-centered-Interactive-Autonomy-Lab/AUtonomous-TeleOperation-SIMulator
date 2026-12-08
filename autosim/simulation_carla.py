@@ -817,7 +817,7 @@ class CarlaSimulation(Simulation):
                 blueprint = fallback[car.map_object_id % len(fallback)] if fallback else None
             actor = None
             location = car.get_location()
-            for lift in (0.15, 0.5):
+            for lift in (0.15, 0.5, 1.0):     # (higher if the curb is in the way; it settles)
                 if blueprint is None:
                     break
                 if blueprint.has_attribute("role_name"):
@@ -3013,7 +3013,7 @@ class CarlaSimulation(Simulation):
         chosen = []
         for blueprint in library.filter("vehicle.*"):
             def attribute(name):
-                return blueprint.get_attribute(name).as_str() if blueprint.has_attribute(name) else ""
+                return _blueprint_attribute(blueprint, name)
             if attribute("number_of_wheels") not in ("", "4"):
                 continue
             if attribute("base_type") and attribute("base_type").lower() not in ("car", "van"):
@@ -3033,8 +3033,10 @@ class CarlaSimulation(Simulation):
                 # CARLA's Traffic Manager DELETES any of its cars that stands still for 90 s
                 # (e.g. queued behind the AV while the operator decides): "hero" cars are exempt.
                 blueprint.set_attribute("role_name", "hero")
-            if blueprint.has_attribute("color"):
-                blueprint.set_attribute("color", random.choice(blueprint.get_attribute("color").recommended_values))
+            colors = list(getattr(blueprint.get_attribute("color"), "recommended_values", [])) \
+                if blueprint.has_attribute("color") else []
+            if colors:
+                blueprint.set_attribute("color", random.choice(colors))
             car = self.world.try_spawn_actor(blueprint, point)
             if car is None:
                 continue
@@ -3378,6 +3380,20 @@ def _first_conflict(ours, theirs, width: float):
     norm = math.hypot(ux, uy) * math.hypot(vx, vy)
     merging = norm > 0 and (ux * vx + uy * vy) / norm > 0.8 and (c[0] - a[0]) ** 2 + (c[1] - a[1]) ** 2 < limit
     return our_in, our_out, their_in, their_out, merging
+
+
+def _blueprint_attribute(blueprint, name: str) -> str:
+    """A blueprint attribute as text, whatever its CARLA type ("" if missing).  CARLA
+    refuses ``as_str()`` on number attributes such as number_of_wheels."""
+    if not blueprint.has_attribute(name):
+        return ""
+    attribute = blueprint.get_attribute(name)
+    for read in ("as_str", "as_int", "as_float", "as_bool"):
+        try:
+            return str(getattr(attribute, read)())
+        except (RuntimeError, AttributeError, TypeError, ValueError):
+            continue
+    return ""
 
 
 def _following_speed(gap: float, lead_speed: float, speed: float, min_gap: Optional[float] = None) -> float:
