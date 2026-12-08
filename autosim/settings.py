@@ -313,6 +313,7 @@ CURB_SPOT_CHECK_AHEAD_METERS: float = 25.0     # start checking this far before 
 CURB_SPOT_SEARCH_METERS: float = 60.0          # look this far ahead for a free spot
 CURB_SPOT_MARGIN_METERS: float = 2.0           # free space before and after the car
 REPLACE_MAP_PARKED_CARS: bool = True          # map parked cars -> real parked vehicles (seen by all)
+START_CLEARANCE_METERS: float = 3.0           # the AV starts at least this far from a parked car
 CURB_SPOT_ENTRY_METERS: float = 8.0            # plus this much free behind it, to drive into it
 CURB_APPROACH_METERS: float = 10.0             # steer to the curb only this close to the spot
 CURB_SPOT_GIVE_UP_METERS: float = 300.0        # no free spot within this: ask the operator

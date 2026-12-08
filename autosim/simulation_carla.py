@@ -2345,6 +2345,7 @@ class CarlaSimulation(Simulation):
                     index, len(spawn_points) - 1))
                 index = 0
             transform = spawn_points[index]
+        transform = self._clear_start(transform)
         ego = self.world.try_spawn_actor(blueprint, transform)
         if ego is None:   # something is in the way: try slightly higher, then other spawn points
             for candidate in [carla.Transform(transform.location + carla.Location(z=1.0), transform.rotation)] + spawn_points:
@@ -2357,6 +2358,47 @@ class CarlaSimulation(Simulation):
         self.ego = ego
         self.spawned.append(ego)
         self.world.wait_for_tick()
+
+    def _clear_start(self, transform):
+        """A start position for the AV that is not among the map's parked cars.  CARLA's
+        spawn points ignore them (they are scenery), and in Town10 some stand in the
+        rightmost driving lane: the AV would start inside or bumper to bumper with them.
+        Then it starts in the next lane going the same way, or a little further on."""
+        parked = [(car.get_location(), car.bounding_box.extent.x) for car in self._parked_cars]
+        if not parked:
+            return transform
+
+        def free(location, forward) -> bool:
+            for spot, length in parked:
+                along = (spot.x - location.x) * forward.x + (spot.y - location.y) * forward.y
+                across = abs((spot.x - location.x) * forward.y - (spot.y - location.y) * forward.x)
+                if across < 2.6 and abs(along) < length + 2.4 + settings.START_CLEARANCE_METERS:
+                    return False             # in this lane, too close ahead or behind
+            return True
+        if free(transform.location, transform.get_forward_vector()):
+            return transform
+        here = self.map.get_waypoint(transform.location)
+        if here is None:
+            return transform
+        for ahead in (0.0, 8.0, 16.0, 24.0, 32.0, 45.0, 60.0, 80.0):
+            for lanes in (0, -1, 1, -2, 2):
+                lane = _lanes_over(here, lanes, driving_only=True) if lanes else here
+                if lane is None or (lane.lane_id > 0) != (here.lane_id > 0):
+                    continue
+                if ahead:
+                    following = lane.next(ahead)
+                    if not following:
+                        continue
+                    lane = following[0]
+                if lane.is_junction or not free(lane.transform.location, lane.transform.get_forward_vector()):
+                    continue
+                location = lane.transform.location
+                print("[carla] The start position is among parked cars; starting {}{}.".format(
+                    "in the next lane" if lanes else "", " {:.0f} m further on".format(ahead) if ahead else ""))
+                return carla.Transform(carla.Location(location.x, location.y, transform.location.z),
+                                       lane.transform.rotation)
+        print("[carla] Warning: no start position clear of parked cars near the spawn point.")
+        return transform
 
     def _ego_waypoint(self):
         """The lane the car is in and facing along.  ``map.get_waypoint`` returns the
