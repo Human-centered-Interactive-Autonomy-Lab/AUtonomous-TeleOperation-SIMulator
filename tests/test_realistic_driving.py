@@ -27,19 +27,19 @@ def fake_carla_module(monkeypatch):
     return clock
 
 
-def make(clock, av_x=0.0, speed=9.0, parked=(), npcs=(), props=()):
+def make(clock, av_x=0.0, speed=9.0, parked=(), npcs=(), props=(), lane=-2):
     world = World()
     sim = sc.CarlaSimulation()
     sim._RoadOption = types.SimpleNamespace(LANEFOLLOW="follow")
     sim.world, sim.map = world, Map()
     sim.agent = Agent(world)
-    ego = Ego(world, -2, av_x, speed)
+    ego = Ego(world, lane, av_x, speed)
     world.actors.append(ego)
     sim.ego = ego
     world.env = [EnvObject(9000 + i, x, 8.0, along_y=(i % 2 == 0)) for i, x in enumerate(parked)]
     sim._cache_traffic_controls()
     sim._park_map_cars()
-    sim.route = sc._Route([Waypoint(-2, x) for x in range(int(av_x) - 20, int(av_x) + 900, 2)])
+    sim.route = sc._Route([Waypoint(lane, x) for x in range(int(av_x) - 20, int(av_x) + 900, 2)])
     sim.route_index = 0
     sim.mode = DrivingMode.AUTONOMOUS
     sim.target_speed_mph = 25.0
@@ -199,13 +199,21 @@ def junction_road(sim, start):
     sim._update_state()
 
 
-def test_no_lane_change_starts_near_or_in_an_intersection(fake_carla_module):
+def test_no_lane_change_in_or_near_an_intersection(fake_carla_module):
+    """Passing a stopped car before an intersection: any lane change happens more than
+    15 m before it (or after it) -- never in it or right next to it."""
     clock = fake_carla_module
-    sim, world, ego = make(clock, av_x=170.0, speed=0.0, npcs=[(-2, 186.0, 0.0)])   # stopped car just before it
-    junction_road(sim, 170.0)
-    run(sim, world, ego, clock, 15.0)
-    assert sim.lane_offset == 0, "no passing manoeuvre right before the intersection"
-    assert sim._lane_change_blocker(-1) == "near an intersection"
+    sim, world, ego = make(clock, av_x=150.0, speed=0.0, npcs=[(-2, 175.0, 0.0)])   # stopped car before it
+    junction_road(sim, 150.0)
+    sideways_at = []
+    last_y = ego.loc.y
+    for _ in range(int(30 / DT)):
+        run(sim, world, ego, clock, DT)
+        if abs(ego.loc.y - last_y) > 0.01:
+            sideways_at.append(ego.loc.x + 2.4)          # front bumper while moving sideways
+        last_y = ego.loc.y
+    bad = [x for x in sideways_at if 200.0 - 15.0 < x < 222.0 + 2.0]
+    assert not bad, bad[:5]
 
 
 def drive_left_lane_toward_junction(clock, start):
@@ -225,7 +233,7 @@ def drive_left_lane_toward_junction(clock, start):
 
 
 def test_stays_in_the_left_lane_through_the_intersection(fake_carla_module):
-    lanes, changed_at = drive_left_lane_toward_junction(fake_carla_module, 168.0)   # 32 m before it
+    lanes, changed_at = drive_left_lane_toward_junction(fake_carla_module, 180.0)   # 20 m before it
     assert lanes == {2.0}, lanes             # y = 1.75: the left lane, all the way through
     assert changed_at is None or changed_at > 222.0 + 2.0, changed_at
 
@@ -389,3 +397,33 @@ def test_detour_turn_uses_the_lane_that_has_the_turn():
         change = sc._first_junction_turn(waypoints)
         assert lanes == expect_lanes, (start_lane, turn, lanes)
         assert change is not None and (change < -30 if turn == "left" else change > 30), (start_lane, turn, change)
+
+
+def test_keeps_right_when_its_route_is_in_the_left_lane(fake_carla_module):
+    """E.g. it started in the left lane: it moves to the right lane (when clear) and stays."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, lane=-1)
+    run(sim, world, ego, clock, 15.0)
+    assert abs(ego.loc.y - 5.25) < 0.3, ego.loc.y
+    assert sim.lane_offset == 1
+
+
+def test_pull_over_from_the_left_lane_never_stops_in_the_street(fake_carla_module):
+    """A car beside us in the right lane at first: the AV does not stop in the street; it
+    gets over when clear and ends right at the curb."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, lane=-1, npcs=[(-2, 0.0, 9.0)])
+    sim._manage_lanes = lambda *a: None                 # (stay left until the pull-over)
+    run(sim, world, ego, clock, 1.0)
+    sc.CarlaSimulation.pull_over(sim)
+    stops_in_street = []
+
+    def watch():
+        if ego.v < 0.1 and ego.loc.y < 6.0:
+            stops_in_street.append(ego.loc.x)
+        return sim.mode != DrivingMode.PULLING_OVER
+    closest = run(sim, world, ego, clock, 90.0, until=watch)
+    assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
+    assert not stops_in_street, stops_in_street[:3]
+    assert closest > 0.5, closest
+    assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb", ego.loc.y)

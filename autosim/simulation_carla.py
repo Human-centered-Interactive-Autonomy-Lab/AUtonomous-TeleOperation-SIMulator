@@ -462,8 +462,20 @@ class CarlaSimulation(Simulation):
             if self.state.route_traveled_m >= self.pull_over_end_m - 1.0 and self._curb_offset is not None \
                     and self.curb_after_m is None and self._creep_to_curb():
                 pass                                      # not at the curb yet: roll on a little
+            elif (self.state.route_traveled_m >= self.pull_over_end_m or self.agent.done()) and \
+                    self.curb_after_m is None and self._curb_offset is None:
+                # Not even in the curb lane yet (traffic beside us): never stop in the street --
+                # drive on and get over when it is safe.
+                self.pull_over_end_m = self.state.route_traveled_m + 15.0
+                self._extend_route_to(self.pull_over_end_m + 10.0)
             elif self.state.route_traveled_m >= self.pull_over_end_m or self.agent.done():
                 if stopped:
+                    ego = self.ego.get_location()
+                    _, lateral, index = self.route.project(ego.x, ego.y, near_index=self.route_index)
+                    width = self.route.waypoints[index].lane_width or 3.5
+                    if self._curb_offset is not None:
+                        print("[carla] Pulled over {:.1f} m from the curb.".format(max(0.0, self._curb_offset - (
+                            lateral - self.lane_offset * width)) + settings.PULL_OVER_EDGE_MARGIN_METERS))
                     self.set_hazard_lights(True)
                     if self.route_finishing and self.route_end_action == "pickup":
                         self.route_finishing = False
@@ -526,7 +538,7 @@ class CarlaSimulation(Simulation):
             self.lane_offset = lanes
         if self.lane_return_at_m is not None and self.state.route_traveled_m >= self.lane_return_at_m:
             self.lane_return_at_m = None
-            self.lane_target = 0     # back to the original lane (when safe)
+            self.lane_target = self._keep_right_target()     # back to our side / the right (when safe)
         self._update_lane()
         if self._pass_from_lane is not None and self._overtaking is not None:
             if self.lane_offset == self._pass_from_lane:
@@ -1827,7 +1839,7 @@ class CarlaSimulation(Simulation):
         self.curb_after_m = None
         self._curb_pending = False            # a pull-over in progress is cancelled ...
         if self._overtaking is None and self._keep_lane_until_m is None:
-            self.lane_target = 0              # ... and the car merges back into the route's lane when safe
+            self.lane_target = self._keep_right_target()   # ... and the car keeps right (lane change when safe)
         self._blocked_since = None
         if self._junction_asked is not None:    # the operator checked the blocked intersection: cross it
             self._junction_asked["cleared"] = True
@@ -2068,6 +2080,13 @@ class CarlaSimulation(Simulation):
             return
         self._curb_pending = False
         self._curb_offset = self._curb_offset_at(self.pull_over_end_m)   # steered to only near the spot
+        # Just got into the curb lane (it may have taken a while): leave room to finish that
+        # lane change and then steer over to the curb gently, before stopping.
+        room = self.state.route_traveled_m + LANE_CHANGE_SKIP_METERS + self._curb_approach_m()
+        if self.pull_over_end_m < room:
+            self.pull_over_end_m = room
+            self._extend_route_to(room + 10.0)
+            self._curb_offset = self._curb_offset_at(self.pull_over_end_m)
         self._curb_offset_for = self.pull_over_end_m
         self._creep_m = 0.0
         self.agent.set_target_speed(min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_KMH)
@@ -2885,10 +2904,23 @@ class CarlaSimulation(Simulation):
             lane = following[0]
         return bool(self._way_through(lane, route.index_at(junction["entry_m"])))
 
+    def _keep_right_target(self) -> int:
+        """The lane to drive in (lanes right of the route's lane): the rightmost one going
+        our way, unless a turn ahead cannot be made from there (then the nearest lane that
+        can, the route's own lane at worst)."""
+        if not settings.KEEP_RIGHT or self.route is None:
+            return 0
+        waypoint = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
+        _, right = _rightmost_lane(waypoint)
+        for lanes in range(right, 0, -1):
+            if not self._turn_ahead_needs_route_lane(lanes):
+                return lanes
+        return 0
+
     def _manage_lanes(self, hazard_vehicle: Optional[Any]) -> None:
         """AV mode: pass a stopped car in the next lane, then go back to the route's lane."""
         now = time.monotonic()
-        if self._overtaking is not None or (self.lane_target != 0 and not self._curb_pending):
+        if self._overtaking is not None or self._keep_lane_until_m is not None:
             passed = True
             if self._overtaking is not None:
                 actor = (self.world.get_actor(self._overtaking) if self._overtaking >= 0 else
@@ -2903,7 +2935,13 @@ class CarlaSimulation(Simulation):
             if passed or self._turn_ahead_needs_route_lane():
                 self._overtaking = None
                 self._keep_lane_until_m = None
-                self.lane_target = 0                  # keep right except to pass
+                self.lane_target = self._keep_right_target()     # keep right except to pass
+        elif not self._curb_pending and self.lane_target == self.lane_offset and self._tick_count % 10 == 0:
+            # Keep right (the lane a turn ahead needs, if that is another one): so right turns
+            # are made from -- and end in -- the right lane, and pulling over starts there.
+            target = self._keep_right_target()
+            if target != self.lane_target:
+                self.lane_target = target
         if hazard_vehicle is None or not settings.OVERTAKE_STOPPED_VEHICLES:
             self._stuck_behind_since = None
             return
