@@ -304,10 +304,17 @@ class TrafficManager:
     def vehicle_percentage_speed_difference(self, car, percent):
         car.desired = None
 
-    def force_lane_change(self, car, left):
-        for lane in ((-1, 1) if left else (-2, 2)):
-            if (lane < 0) == (car.lane < 0) and lane != car.lane:
-                car.target_lane = lane
+    def force_lane_change(self, car, to_right):
+        """Like CARLA 0.9.15: True = the lane on its right; moves over WITHOUT checking."""
+        order = [2, 1, -1, -2]                    # left to right as seen driving east
+        i = order.index(car.lane)
+        step = 1 if to_right else -1
+        if car.lane > 0:                          # westbound: its right is our left
+            step = -step
+        j = i + step
+        if 0 <= j < len(order) and (order[j] < 0) == (car.lane < 0):
+            car.lane = car.target_lane = order[j]
+            car.loc = Location(car.loc.x, LANES[car.lane][0])
 
     def get_port(self):
         return 8000
