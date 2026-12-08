@@ -332,6 +332,7 @@ DEFAULT_TRAFFIC_VEHICLES: int = 20           # scenes without a "traffic" entry 
 DEFAULT_TRAFFIC_WALKERS: int = 15
 NPC_FOLLOW_DISTANCE_METERS: float = 4.0       # gap background cars keep to the car ahead
 NPC_SPEED_BELOW_LIMIT_PERCENT: float = 20.0   # how far below the speed limit they drive
+NPC_LANE_CHANGES: bool = False               # their own overtaking (could cut into the AV)
 NPC_YIELD_TO_AV: bool = True                 # background cars wait at intersections when it is the AV's turn
 NPC_YIELD_MAX_SECONDS: float = 20.0          # never held longer than this
 # A background car standing still this long (not at a red light) is nudged

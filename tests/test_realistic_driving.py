@@ -427,3 +427,44 @@ def test_pull_over_from_the_left_lane_never_stops_in_the_street(fake_carla_modul
     assert not stops_in_street, stops_in_street[:3]
     assert closest > 0.5, closest
     assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb", ego.loc.y)
+
+
+def test_last_moment_brake_for_a_car_cutting_in(fake_carla_module):
+    """A background car cuts in right in front (as if BasicAgent had missed it): the AV's
+    safety net brakes -- no collision."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0, npcs=[(-1, 9.0, 6.0)])
+    sim.agent.blocked = lambda ego: False             # BasicAgent's own emergency stop misses it
+    sim._manage_lanes = lambda *a: None
+    car = sim._npc_cars[0]
+    run(sim, world, ego, clock, 0.3)
+    sim._traffic_manager.force_lane_change(car, True)  # into our lane, ~5 m ahead, slower
+    reasons = []
+    closest = 99.0
+    for _ in range(int(6 / DT)):
+        closest = min(closest, run(sim, world, ego, clock, DT))
+        reasons.append(sim.state.waiting_for)
+    assert closest > 0.0, closest
+    assert "vehicle in the way" in reasons
+
+
+def test_background_cars_get_the_rules(fake_carla_module):
+    sim, world, ego = make(fake_carla_module)
+    sim._npc_spawn_points = lambda away: [fake.Transform(fake.Location(300, 5.25))]
+    calls = sim._traffic_manager.calls
+    del calls[:]
+    assert sim._spawn_npc_car(away_from_ego=10.0)
+    for rule in ("ignore_lights_percentage", "ignore_signs_percentage", "ignore_vehicles_percentage",
+                 "ignore_walkers_percentage", "auto_lane_change", "random_left_lanechange_percentage",
+                 "random_right_lanechange_percentage", "keep_right_rule_percentage"):
+        assert rule in calls, rule
+
+
+def test_one_collision_per_contact_with_a_description(fake_carla_module):
+    sim, world, ego = make(fake_carla_module, speed=0.0, npcs=[(-2, -4.0, 2.0)])
+    other = sim._npc_cars[0]
+    for _ in range(5):                                # CARLA reports a contact every frame
+        sim._on_collision(types.SimpleNamespace(other_actor=other))
+    sim._update_state()
+    assert sim.state.collision_count == 1
+    assert "behind" in sim.state.last_collision_with and "mph" in sim.state.last_collision_with
