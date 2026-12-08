@@ -772,4 +772,174 @@ TODO / NEXT TIME  (check in CARLA - none of today's work is CARLA-tested)
     have none?
 [ ] From before: README Python note; better "NOT CONNECTED" message.
 [ ] Fix any more bugs and errors.
+(Open items carry over to the TODO list of the 2026-12-07 entry below.)
+==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-07
+Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
+Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
+Local folder: C:\Carla\AUtonomous-TeleOperation-SIMulator
+Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged)
+Pull requests: #32 to #42, all merged into main
+==========================================================================
+
+SUMMARY
+-------
+Goal today: scan the whole simulator (GUI + CARLA side) for bugs and make
+the driving realistic: pull over at the curb, safe lane use (left lane to
+pass, no lane changes in intersections), no stuck or vanishing traffic,
+no unnecessary crashes.
+- Checked the code against CARLA 0.9.15's own source (Traffic Manager,
+  BasicAgent). This found the real causes of several problems that the
+  11/16 fixes had not solved.
+- Two independent reviews (simulator code vs. the CARLA API; a full
+  click-through of the GUI in all 16 scenarios) - all findings fixed.
+- New: version in the window title, a CARLA self-test, a fake CARLA for
+  the automated tests (76 tests now, was 48).
+- Several regressions of my own were found in CARLA during the day and
+  fixed (start crash, stacked cars at the start) - see section 3.
+NOTE: tested in the fake CARLA only; CARLA results came from my runs.
+
+
+--------------------------------------------------------------------------
+1. HOW TO CHECK WHICH VERSION IS RUNNING  (#32)
+--------------------------------------------------------------------------
+The window title ends with the date and commit, e.g.
+  AUTOSIM - Remote Operator Station  [2026-12-07 2b08fd8]
+Same line in the terminal at start. "+ local edits" = I changed files in
+my copy (git status). After "git pull" it must show the newest commit.
+
+
+--------------------------------------------------------------------------
+2. CAUSES FOUND IN CARLA'S SOURCE  (#32, #35)
+--------------------------------------------------------------------------
+- Traffic Manager DELETES any of its cars that stands still 90 s (180 s
+  at a red light), e.g. queued behind the AV = the "despawning".
+  Fix: background cars get role_name "hero" (exempt).
+- BasicAgent only braked for a car centred in its own lane, and braked
+  hard within ~5 m + speed. Fix: outline detection along its path
+  (use_bbs_detection) + smooth following (1.6 s gap, 3 m when stopped,
+  6 m behind a parked car to pass it; FOLLOW_* settings).
+- BasicAgent does not slow for turns -> swung across lanes. Fix: curve
+  speed limit (~10 mph in a 90-degree city turn; CURVE_* settings).
+- force_lane_change moves a car over WITHOUT checking, and True = right
+  (we assumed left). Our stuck-car nudge pushed cars into the AV. Fix:
+  only into a lane checked to be free, correct direction.
+- The map's parked cars are scenery: invisible to BasicAgent, the
+  Traffic Manager and spawn points.
+
+
+--------------------------------------------------------------------------
+3. PARKED CARS AND THE START POSITION  (#32-#38)
+--------------------------------------------------------------------------
+- Tried replacing the map's parked cars by real parked vehicles (#32).
+  Caused a crash at start (#33, number_of_wheels attribute) and cars
+  dropped on each other / the AV (#34, #36). Final solution (#37):
+  nothing is spawned; parked cars standing IN a driving lane are removed
+  for the scenario; curb / parking-lane cars stay and the AV's own checks
+  see them. (REPLACE_MAP_PARKED_CARS = False, REMOVE_PARKED_CARS_IN_
+  DRIVING_LANES = True.)
+- The AV never starts among parked cars (#36).
+- Stack of cars at the start (#38): CARLA keeps actors of runs that were
+  killed (window/terminal closed, crash). Each new AV was put 1 m above
+  the old one. Now every scenario first removes leftover vehicles,
+  pedestrians and sensors (CLEAR_LEFTOVER_ACTORS_AT_START). Tip: if the
+  world looks strange, restart CarlaUE4 once.
+
+
+--------------------------------------------------------------------------
+4. PULLING OVER  (#39, #40, #42)
+--------------------------------------------------------------------------
+- Goes all the way to the curb (past parking / shoulder / border lanes
+  up to the sidewalk), 0.3 m to spare; steers in gradually; rolls on up
+  to 20 m if not there yet.
+- Never stops in the travel lane: cars waiting in traffic are not an
+  obstacle; if the curb is full it keeps driving ("free spot at the
+  curb") instead of giving up in the lane.
+- Must be in the curb lane first; keeps driving until it can get over.
+- Console: "In the curb lane; road here (to the right): ... -> X m over
+  to the curb" and "Pulled over X m from the curb."
+STILL REPORTED AT END OF DAY: "stops in traffic" - #42 is the newest fix,
+not yet checked in CARLA.
+
+
+--------------------------------------------------------------------------
+5. LANES, INTERSECTIONS, RIGHT OF WAY  (#39, #40)
+--------------------------------------------------------------------------
+- Keep right (KEEP_RIGHT): rightmost lane except to pass or when a turn
+  needs another lane -> right turns from and into the right lane.
+- No lane changes inside or within 15 m of an intersection (was 25 m).
+- Passes slow / stopped cars in the left lane after 3 s.
+- Could freeze before a turn in the wrong lane: now merges until just
+  before it, else takes the way its own lane goes after 15 s.
+- Pull-overs obey stop signs / right of way (also if the spot search
+  goes through an intersection).
+
+
+--------------------------------------------------------------------------
+6. BACKGROUND TRAFFIC  (#32, #35, #41)
+--------------------------------------------------------------------------
+- Obey every light and sign, never ignore the AV or pedestrians, no lane
+  changes of their own (NPC_LANE_CHANGES = False), only cars and vans.
+- Stop before cones / barriers or go around them on the correct side.
+- Wait for the AV's turn at intersections (from 11/16) - unchanged.
+- Scenes without a "traffic" line get everyday traffic (20 cars, 15
+  pedestrians: DEFAULT_TRAFFIC_*). This answers the open question of 11/16.
+- Stuck cars are moved only when 120 m+ away (out of camera sight).
+
+
+--------------------------------------------------------------------------
+7. COLLISIONS  (#41)
+--------------------------------------------------------------------------
+- AV safety net: predicts 1.2 s ahead for every nearby vehicle and brakes
+  hard if they would collide ("vehicle in the way").
+- One collision per contact (CARLA reported every frame), described:
+  "COLLISION: vehicle.x behind-left, it 9 mph / AV 0 mph (AV: ..., waiting
+  for: ..., lane +1)" in the console and events.csv.
+STILL REPORTED AT END OF DAY: "crashes into random cars" - #41 not yet
+checked in CARLA; need the COLLISION line to find the exact case.
+
+
+--------------------------------------------------------------------------
+8. GUI FIXES  (#32, #39)
+--------------------------------------------------------------------------
+- E-STOP (when set to skip the delay) cancels commands still on the way.
+- Manual Control is a real toggle; flag follows the car; a task stop is
+  ignored while I drive manually.
+- Hazard switch no longer flips back; one click per frame (no double
+  answers); answers must be valid; task script errors cannot crash it.
+- Closing / replacing the call window ends the call (logged); fleet
+  alert removed when the car drives on.
+- No overlaps; text wraps; labels shrink instead of being cut; minimum
+  window 1024x700.
+- Reroute always works: detour uses the lane that has the turn (Town10:
+  left turns only from the left lane), pass the blockage, or turn around.
+
+
+--------------------------------------------------------------------------
+9. SELF-TEST IN CARLA (no GUI)
+--------------------------------------------------------------------------
+  python tools/carla_selftest.py
+  python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenario blocked_lane --minutes 4
+Drives a scenario alone for a few minutes, pulls over every 45 s, ends
+with PASS / FAIL lines (collisions, pull-over distance, lane changes near
+intersections, disappeared / stuck background cars) and writes
+selftest_report.txt (paste its text to Claude: Get-Content selftest_report.txt).
+
+
+--------------------------------------------------------------------------
+TODO / NEXT TIME
+--------------------------------------------------------------------------
+[ ] git pull; title must show 2026-12-07 2b08fd8 (or newer).
+[ ] Restart CarlaUE4 before testing (clears old leftovers).
+[ ] Pull Over in traffic: does it reach the curb? Copy the two console
+    lines "In the curb lane; road here ..." and "Pulled over X m ...".
+[ ] Any crash: copy the "COLLISION: ..." line (+ screenshot).
+[ ] Right turns: stays in the right lane?
+[ ] Run python tools/carla_selftest.py and send the report.
+[ ] Reroute: next left / right turn, Turn around (police_blockage).
+[ ] From before: README Python note; better "NOT CONNECTED" message.
+[ ] Fix any more bugs and errors.
 ==========================================================================
