@@ -135,6 +135,8 @@ class _ParkedCar:
 
     def __init__(self, ident: int, location, yaw: float, extent) -> None:
         self.id = ident                    # negative: never clashes with an actor id
+        self.map_object_id = None          # the map object it stands for (and others of the same car)
+        self.twins: List[Any] = []
         self._transform = carla.Transform(carla.Location(location.x, location.y, location.z),
                                           carla.Rotation(yaw=yaw))
         self.bounding_box = _Box(extent)
@@ -330,6 +332,9 @@ class CarlaSimulation(Simulation):
         else:
             self.mode = DrivingMode.AUTONOMOUS
             speed = (start_speed if start_speed is not None else target_speed_mph) * MPH_TO_MPS
+            lead = self._lead_vehicle()
+            if lead is not None:          # something close ahead: start no faster than can follow it
+                speed = min(speed, _following_speed(lead[0], lead[1], 0.0))
             forward = self.ego.get_transform().get_forward_vector()
             self.ego.set_target_velocity(carla.Vector3D(forward.x * speed, forward.y * speed, 0.0))
         self.world.wait_for_tick()
@@ -744,7 +749,6 @@ class CarlaSimulation(Simulation):
         found: List[_ParkedCar] = []
         labels = [getattr(carla.CityObjectLabel, name) for name in ("Car", "Truck", "Bus", "Motorcycle", "Vehicles")
                   if hasattr(getattr(carla, "CityObjectLabel", None), name)]
-        actors = [a.get_location() for a in self.world.get_actors().filter("vehicle.*")]
         seen = set()
         for label in labels:
             try:
@@ -766,11 +770,15 @@ class CarlaSimulation(Simulation):
                     length, width, yaw = width, length, yaw + 90.0
                 if item.id in seen or not 1.2 < length < 9.0 or not 0.4 < width < 2.0:
                     continue                                # not a single vehicle (e.g. a merged mesh)
-                if any(location.distance(spot) < 1.0 for spot in actors):
-                    continue                                # an actor after all
+                twin = next((car for car in found if car.get_location().distance(location) < 2.0), None)
+                if twin is not None:                        # the same parked car again (another part of it)
+                    seen.add(item.id)
+                    twin.twins.append(item.id)
+                    continue
                 seen.add(item.id)
                 car = _ParkedCar(-len(found) - 1, location, yaw, carla.Vector3D(length, width, box.extent.z))
                 car.map_object_id = item.id
+                car.twins = []
                 found.append(car)
         if not found and labels:
             print("[carla] No parked cars found in the map's objects; relying on the front obstacle sensor.")
@@ -798,7 +806,7 @@ class CarlaSimulation(Simulation):
         self._parked_actors, self._parked_actor_ids = [], set()
         if not settings.REPLACE_MAP_PARKED_CARS or not self._parked_cars:
             return
-        ids = {car.map_object_id for car in self._parked_cars}
+        ids = {car.map_object_id for car in self._parked_cars} | {i for car in self._parked_cars for i in car.twins}
         try:
             self.world.enable_environment_objects(ids, False)
         except (AttributeError, RuntimeError) as error:
@@ -817,7 +825,15 @@ class CarlaSimulation(Simulation):
                 blueprint = fallback[car.map_object_id % len(fallback)] if fallback else None
             actor = None
             location = car.get_location()
-            for lift in (0.15, 0.5, 1.0):     # (higher if the curb is in the way; it settles)
+            occupied = any(other.get_location().distance(location) < box.x + other.bounding_box.extent.x + 0.3
+                           and abs(other.get_location().z - location.z) < 3.0
+                           for other in self.world.get_actors().filter("vehicle.*"))
+            if occupied:
+                # Something already stands there (e.g. our own car's start): leave this one out
+                # entirely -- showing the map's car again would put it inside that vehicle.
+                print("[carla] A map parked car overlaps a vehicle already there; left out.")
+                continue
+            for lift in (0.15, 0.5):
                 if blueprint is None:
                     break
                 if blueprint.has_attribute("role_name"):
@@ -827,11 +843,12 @@ class CarlaSimulation(Simulation):
                 actor = self.world.try_spawn_actor(blueprint, transform)
                 if actor is not None:
                     break
-            if actor is None:                      # no room (e.g. our car right there): keep the map's car
+            if actor is None:                      # no room (the curb, a wall): keep the map's car
                 kept.append(car)
                 try:
-                    self.world.enable_environment_objects({car.map_object_id}, True)
+                    self.world.enable_environment_objects({car.map_object_id} | set(car.twins), True)
                     self._hidden_map_cars.discard(car.map_object_id)
+                    self._hidden_map_cars -= set(car.twins)
                 except (AttributeError, RuntimeError):
                     pass
                 continue

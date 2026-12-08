@@ -13,7 +13,7 @@ import fake_carla
 from fake_carla import Agent, EnvObject, Ego, Map, TrafficManager, Vehicle, Waypoint, World, outline_gap
 
 fake = fake_carla.install()
-from autosim import settings, simulation_carla as sc  # noqa: E402
+from autosim import simulation_carla as sc  # noqa: E402
 from autosim.simulation import DrivingMode  # noqa: E402
 
 DT = 0.05
@@ -230,3 +230,26 @@ def test_goes_back_right_only_well_before_the_intersection(fake_carla_module):
     lanes, changed_at = drive_left_lane_toward_junction(fake_carla_module, 110.0)
     assert changed_at is not None and changed_at < 200.0 - 20.0, changed_at
     assert lanes == {5.0}, lanes             # then straight through in the right lane
+
+
+def test_parked_car_replacement_never_lands_on_a_vehicle(fake_carla_module):
+    """A map car where our car starts, and a map car made of two overlapping objects:
+    no vehicle is spawned on top of another (that caused collisions at the start)."""
+    world = World()
+    sim = sc.CarlaSimulation()
+    sim.world, sim.map = world, Map()
+    ego = Ego(world, -2, 0.0, 0.0)
+    world.actors.append(ego)
+    sim.ego = ego
+    world.env = [EnvObject(9100, 0.5, 5.25),                       # right where our car is
+                 EnvObject(9101, 40.0, 8.0), EnvObject(9102, 40.6, 8.0),   # one car, two objects
+                 EnvObject(9103, 60.0, 8.0)]
+    sim._cache_traffic_controls()
+    sim._park_map_cars()
+    spots = sorted(round(a.loc.x) for a in sim._parked_actors)
+    assert spots == [40, 60], spots
+    assert 9100 in world.hidden and {9101, 9102} <= world.hidden     # left out / replaced, never shown inside a car
+    for a in world.vehicles():
+        for b in world.vehicles():
+            if a is not b:
+                assert a.loc.distance(b.loc) > 4.0
