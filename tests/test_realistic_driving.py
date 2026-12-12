@@ -701,3 +701,95 @@ def test_pull_over_prints_what_its_curb_scan_found(fake_carla_module, capsys):
     out = capsys.readouterr().out
     assert "Curb scan" in out and "parked car / obstacle" in out and "FREE at" in out, out
     assert "FREE at" in sim.last_curb_scan
+
+
+def test_pull_over_picks_a_free_space_past_a_car_waiting_in_the_lane(fake_carla_module):
+    """Heavy traffic: a background car stands in our lane for a moment (a queue, a light).
+    It drives on, so the scan still picks the free space past it at once -- the AV waits
+    behind the car like any driver and then parks there, it does not give the space up."""
+    clock = fake_carla_module
+    row = list(range(-40, 45, 7)) + [x + 56.0 for x in range(0, 120, 7)]      # one 7.4 m space
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row, npcs=[(-2, 30.0, 0.0)])
+    waiting = sim._npc_cars[0]
+    waiting.cruise = 0.0
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    run(sim, world, ego, clock, 0.6)
+    spot = sim._parking["spot"]
+    assert spot is not None, sim.last_curb_scan
+    assert 44 + 2.3 < spot["route_m"] - 20.0 < 56 - 2.3, (spot["route_m"] - 20.0, sim.last_curb_scan)
+    run(sim, world, ego, clock, 3.0)
+    waiting.cruise = 9.0                                 # the queue moves on
+    closest, _ = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert 44 + 2.3 < ego.loc.x - 2.3 and ego.loc.x + 2.3 < 56 - 2.3, ego.loc.x
+    assert closest > 0.2, closest
+
+
+@pytest.mark.parametrize("spacing, flow", [(18.0, 3.0), (22.0, 4.0), (26.0, 8.0), (30.0, 8.0)])
+def test_pull_over_from_the_left_lane_through_dense_traffic(fake_carla_module, spacing, flow):
+    """Heavy traffic in the curb lane (a slow queue, or a steady stream): the AV eases off
+    to a gap in it, merges in behind a car and pulls in -- within a block, without stopping
+    in the street.  (It used to drive along beside the queue for hundreds of metres.)"""
+    clock = fake_carla_module
+    stream = [(-2, -60.0 + spacing * k, flow) for k in range(14)]
+    sim, world, ego = make(clock, av_x=0.0, speed=8.0, npcs=stream, lane=-1)
+    sim.target_speed_mph = 20.0
+    run(sim, world, ego, clock, 0.5)
+    pressed = ego.loc.x
+    sc.CarlaSimulation.pull_over(sim)
+    closest, street_stops = park(sim, world, ego, clock, seconds=60.0)
+    assert_at_the_curb(sim, ego)
+    assert ego.loc.x - pressed < 80.0, ("parked within a block", ego.loc.x - pressed)
+    assert not street_stops, street_stops
+    assert closest > 0.5, closest
+
+
+@pytest.mark.parametrize("lane", [-2, -1])
+def test_pull_in_is_one_smooth_move(fake_carla_module, lane):
+    """From where it starts to steer in to standing at the curb: one smooth move of a few
+    seconds -- not a crawl (it used to brake again and again for the curb halfway in)."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=8.0, lane=lane)
+    sim.target_speed_mph = 20.0
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    began = []
+
+    def watch():
+        if not began and sim._parking is not None and sim._parking["phase"] == "drive_in":
+            began.append(clock[0])
+    park(sim, world, ego, clock, watch=watch)
+    assert_at_the_curb(sim, ego)
+    assert began and clock[0] - began[0] < 6.0, clock[0] - began[0]
+
+
+@pytest.mark.parametrize("free_at", [180.0, 200.0, 240.0])
+def test_next_pickup_waits_at_a_free_curb_spot_and_the_av_stops_beside_them(fake_carla_module, free_at):
+    """The next trip's pickup is planned 200 m on, but the curb there is full of parked
+    cars: the trip ends at the free spot nearest that point instead, the passenger waits
+    there, and the AV stops right beside them.  The map shows the route to them -- not
+    the road the curb search looked at beyond (it used to drive past the passenger and
+    show a route 150 m longer)."""
+    clock = fake_carla_module
+    row = [x for x in range(30, 420, 7) if not free_at - 6 < x < free_at + 6]
+    sim, world, ego = make(clock, av_x=0.0, speed=0.0, parked=row)
+    sim.mode = DrivingMode.ROUTE_COMPLETE
+    waiting = []
+    sim._spawn_waiting_passenger = lambda: waiting.append(
+        sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x)
+    sim._start_boarding = lambda: None
+    assert sc.CarlaSimulation.start_next_trip(sim, 200.0, 300.0)
+    destination = sim.destination_m - 20.0              # (the route starts 20 m behind the AV)
+    free = (max(x for x in row if x < free_at) + 2.3, min(x for x in row if x > free_at) - 2.3)
+    assert free[0] + 2.3 < destination < free[1] - 2.3, (destination, free)
+    assert abs(waiting[0] - destination) < 2.0, (waiting, destination)
+    for _ in range(int(90 / DT)):
+        run(sim, world, ego, clock, DT)
+        if sim.mode == DrivingMode.PICKING_UP:
+            break
+    assert sim.mode == DrivingMode.PICKING_UP, (sim.mode, sim.stop_reason)
+    assert abs(ego.loc.x - waiting[0]) < 3.0, ("beside the passenger", ego.loc.x, waiting[0])
+    assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb", ego.loc.y)
+    assert abs(sim.state.route_length_m - sim.destination_m) < 0.01, "the trip's length: to the passenger"
+    assert abs(sim.route_polyline()[-1][0] - destination) < 2.5, sim.route_polyline()[-1]

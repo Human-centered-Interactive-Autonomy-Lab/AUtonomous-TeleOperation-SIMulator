@@ -10,6 +10,7 @@ and measures what matters for realism:
   * lane changes: how many, and any in or right next to intersections,
   * turns: whether the car came out of each turn in the matching lane (right lane ->
     right lane, left lane -> left lane),
+  * pickups: how far from the waiting passenger the AV stopped,
   * background cars that disappeared (CARLA deleting them), and any that vanished or
     jumped elsewhere while the AV's cameras could see them,
   * background cars standing still for a long time, and why (a queue or a red light is
@@ -99,6 +100,8 @@ def main() -> int:
     in_view = []                     # background cars that vanished / jumped where the cameras could see
     av_waits = {}                    # waiting_for -> longest (s)
     av_wait_since = None
+    pickups = []                     # metres from the waiting passenger where the AV stopped for them
+    last_mode = None
     route_m_at = []
     tick = 1.0 / 20.0
     last = time.monotonic()
@@ -149,6 +152,7 @@ def main() -> int:
         if pull_started is None and now >= next_pull and sim.mode == DrivingMode.AUTONOMOUS:
             sim.pull_over()
             pull_started, pull_collisions = now, collisions_seen
+            pull_from = state.route_traveled_m
             pull_closest = pull_closest_parked = 99.0
             street_stop = 0.0
         if pull_started is not None:
@@ -177,12 +181,18 @@ def main() -> int:
                     result += " WITH COLLISION"
                 how = getattr(sim, "last_pull_over", None) if result.startswith("pulled over") else None
                 pulls.append({"result": result, "closest": pull_closest, "parked": pull_closest_parked,
-                              "seconds": now - pull_started, "street_stop": street_stop, "how": how})
+                              "seconds": now - pull_started, "street_stop": street_stop, "how": how,
+                              "metres": max(0.0, state.route_traveled_m - pull_from)})
                 pull_started = None
                 next_pull = now + options.pull_over_every
                 if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING):
                     time.sleep(1.0)
                     sim.resume_autonomy()
+        if sim.mode == DrivingMode.PICKING_UP and last_mode != DrivingMode.PICKING_UP:
+            pickup = getattr(sim, "pickup", None)
+            if pickup is not None:
+                pickups.append(pickup["walker"].get_location().distance(sim.ego.get_location()))
+        last_mode = sim.mode
         if sim.mode == DrivingMode.ROUTE_COMPLETE:
             sim.start_next_trip(150.0, 400.0)
 
@@ -245,7 +255,8 @@ def main() -> int:
         else:
             detail = pull["result"]
         say("   {:<62} closest: moving car {:.1f} m, parked car {:.1f} m; stood in the street {:.0f} s; "
-            "took {:.0f} s".format(detail, pull["closest"], pull["parked"], pull["street_stop"], pull["seconds"]))
+            "took {:.0f} s and {:.0f} m".format(detail, pull["closest"], pull["parked"], pull["street_stop"],
+                                               pull["seconds"], pull["metres"]))
     say("Lane changes while driving: {}".format(lane_changes))
     say("Turns: {}, into the matching lane: {}".format(len(turns), sum(1 for t in turns if t[4])))
     for seconds, change, before, after, kept in turns:
@@ -253,6 +264,9 @@ def main() -> int:
             side = "left" if change < 0 else "right"
             say("   {:.0f}s {} turn: from lane {} into lane {} (lane 1 = the {}most)".format(
                 seconds, side, before + 1, after + 1, side))
+    say("Pickups: {}, stopped by the passenger (within 8 m): {}{}".format(
+        len(pickups), sum(1 for m in pickups if m <= 8.0),
+        "  (" + ", ".join("{:.0f} m".format(m) for m in pickups) + ")" if pickups else ""))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
@@ -281,6 +295,9 @@ def main() -> int:
              for p in pulls if p["result"].startswith("pulled over"))),
         ("no lane changes in / next to intersections", not lane_changes_near_junction),
         ("turns end in the matching lane (right lane -> right lane)", all(t[4] for t in turns)),
+        ("pull-overs stop within 100 m of pressing Pull Over",
+         all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
+        ("the AV stops by the waiting passenger (within 8 m)", all(m <= 8.0 for m in pickups)),
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),

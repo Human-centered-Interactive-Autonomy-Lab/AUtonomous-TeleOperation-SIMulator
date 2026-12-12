@@ -80,6 +80,12 @@ DEFAULT_SCENARIO_FILE: str = "scenarios/example_battery.csv"
 
 # Folder where session data (event log, scenario summary) is written.
 DEFAULT_OUTPUT_FOLDER: str = "data"
+# Everything printed to the console is also saved to logs/console_<date>_<time>.txt
+# (in the repository folder), newest CONSOLE_LOG_KEEP files kept: send it along when
+# reporting what the AV did.
+SAVE_CONSOLE_LOG: bool = True
+CONSOLE_LOG_FOLDER: str = "logs"
+CONSOLE_LOG_KEEP: int = 30
 
 # Participant identifier used in output folder names when none is given.
 DEFAULT_PARTICIPANT_ID: str = "P000"
@@ -396,6 +402,7 @@ ROUTE_END_PULL_OVER_START_METERS: float = 40.0
 ROUTE_END_CLEAR_OF_JUNCTION_METERS: float = 20.0
 ROUTE_END_MAX_EXTENSION_METERS: float = 60.0
 ROUTE_END_SPOT_WINDOW_METERS: float = 30.0   # the route-end curb spot: from this far before the end
+TRIP_END_SPOT_WINDOW_METERS: float = 40.0    # a new trip ends at the free curb spot nearest its planned end, within this
 
 # At the end of the route a passenger gets out on the curb side, walks to the
 # sidewalk and away, and disappears.  The route is complete once they are gone.
