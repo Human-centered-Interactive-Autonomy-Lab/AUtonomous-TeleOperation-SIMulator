@@ -95,7 +95,9 @@ presses Pull Over every 45 s, and reports collisions; for every pull-over,
 whether it parallel parked or pulled in, how far from the curb and how
 straight it ended, how close it came to moving and to parked cars, and how
 long it stood in the street; lane changes (and any in / next to
-intersections); whether every turn ended in the matching lane; background cars that disappeared (or vanished or jumped while
+intersections); whether every turn ended in the matching lane; how far each
+pull-over went after Pull Over was pressed, and how close to the waiting
+passenger the AV stopped at each pickup; background cars that disappeared (or vanished or jumped while
 the AV's cameras could see them), cars that stood still for over a minute and
 why (a queue or a red light is fine; no visible reason is stuck traffic); and
 how many of the map's parked cars were replaced by real parked vehicles. It
@@ -106,6 +108,14 @@ python tools/carla_selftest.py                                   # heavy traffic
 python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenario blocked_lane --minutes 4
 ```
 
+### Console log
+
+Everything the terminal prints is also saved to
+`logs/console_<date>_<time>.txt` in the repository folder (the newest 30 are
+kept; `SAVE_CONSOLE_LOG` in `autosim/settings.py` turns it off). When the AV
+does something odd, send that file: it has every curb scan, lane change,
+reason for waiting and collision, with the moment it happened.
+
 ### How the AV pulls over and keeps its lane
 
 * **Pull Over** scans the curb ahead right away (and again every half
@@ -114,15 +124,26 @@ python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenari
   reach, braking (up to about 3 m/s^2) while it moves over to the curb lane,
   as a driver does: at 20 mph, a space about 10 m ahead from the curb lane
   or 15 m ahead from the next lane. Never in or within about 10 m of an
-  intersection, not on a curve, and not past cars queued in its lane. It
-  keeps driving in its lane (with the right blinker) until it gets there, and
-  never stops in the street to wait for a spot. The terminal prints the scan,
-  e.g. `Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car
-  / obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)`.
+  intersection, and not on a curve. Background traffic waiting in a queue or
+  at a light does not count as an obstacle: it drives on, so the AV takes the
+  free space past it and waits behind it like any driver. It keeps driving
+  in its lane (with the right blinker) until it gets there, and never stops
+  in the street to wait for a spot. The terminal prints the scan, e.g.
+  `Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car /
+  obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)`.
+* **Heavy traffic in the curb lane**: the AV picks a gap in it (preferably
+  the one just behind, as it is slowing down anyway), eases off to that
+  lane's speed and merges in behind a car -- it no longer drives along beside
+  a slow queue for hundreds of metres. In the fake-traffic tests it parks
+  within 40-80 m of pressing Pull Over with the curb lane full of traffic
+  (at 3-8 m/s, cars 18-30 m apart).
 * A long free stretch: it steers in and stops about 1 ft (0.2-0.3 m) from
-  the curb, straight. A single space between parked cars (from about 7.5 m,
-  1.6 car lengths): it stops beside the car in front and **backs in**
-  (parallel parks), waiting first if a car is coming up behind.
+  the curb, straight, in one smooth move of about 5 s. A car passing in the
+  lane beside it does not stop it half-way in (that would leave its back end
+  in the lane); only something it would get closer to does. A single space
+  between parked cars (from about 7.5 m, 1.6 car lengths): it stops beside
+  the car in front and **backs in** (parallel parks), waiting first if a car
+  is coming up behind.
 * If the spot gets taken on the way, it goes on to the next one. On resume
   it pulls back out (backing up first if the space is tight) when traffic
   leaves a gap. If it cannot get out, it asks for Manual Control.
@@ -158,6 +179,13 @@ recorded in the session folder `data/TRAFFIC_<date>_<time>/`:
   (`details` -> `other`), plus the AV's mode and speed at that moment. A
   collision while the AV is stopped (speed 0) usually means another car ran
   into it.
+
+**Pickups**: each next pickup is planned 150-300 m on, and the trip ends at
+the free curb spot nearest that point (within 40 m: not beside parked cars,
+in an intersection or on a curve). The passenger waits on the sidewalk
+there, and the AV pulls over at the free spot nearest them -- before or after,
+whichever is closer. The map draws the route to the passenger (the circle is
+where they wait), not the road the curb search looked at beyond it.
 
 For even more traffic, raise the numbers in the scene's `"traffic"` line
 (Town10 has about 150 spawn points for cars).

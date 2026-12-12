@@ -1153,3 +1153,78 @@ TODO / NEXT TIME
 [ ] python tools/carla_selftest.py -> send selftest_report.txt
     (new line "Turns: N, into the matching lane: N").
 ==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-12 (part 3: after testing #46 in CARLA)
+Pull requests: #47 (pull over at once in traffic + pickup at the passenger) - to merge
+==========================================================================
+
+WHAT I SAW IN CARLA (heavy traffic, Town10)
+-------------------------------------------
+1. Pull Over still too slow: it did not take a free spot on the right that
+   was clearly there.
+2. Going to pick up the next passenger, the route went past the
+   destination and was much longer than it should be.
+(Turns seemed fine after #46.)
+
+CAUSES FOUND  (reproduced in the fake world with traffic)
+---------------------------------------------------------
+1. Pull Over in traffic:
+   - A background car waiting for a moment in our lane (queue, light)
+     counted as a standing obstacle: every spot past it was rejected
+     ("past a queue in the lane"), so the AV drove on.
+   - From the left lane with traffic in the curb lane, the lane change
+     waited for a gap that never came: the AV drove along beside the
+     queue at search speed (12 mph). With the curb lane at 3-8 m/s and
+     cars 18-30 m apart it drove 80 to 300+ m before pulling over.
+   - Pulling in, it braked again and again for the curb: its look-ahead
+     kept the wheel as it was, but the S-curve straightens out. It crept
+     the last metres for 5-10 s.
+   - A car passing in the lane beside it stopped it half-way in (its back
+     end still in the lane), and passing cars brushed it.
+2. Pickup: the passenger was put where the 150-300 m route happened to end
+   (often beside parked cars). The car then looked for a spot only FORWARD
+   from 30 m before them, so it stopped past them, and the curb search
+   extended the route by ~190 m - which the map drew as the route, with the
+   destination circle at its end.
+
+FIXES  (#47)
+------------
+- Background traffic is "moving" to the curb scan even while it waits:
+  the AV takes the free spot past it and waits behind it like a driver.
+- Merging to the curb lane: it picks a gap in that lane (preferably just
+  behind), eases off to that lane's speed and slips in behind a car; a car
+  pulling away ahead may be closer than for an ordinary lane change. One
+  console line instead of a re-scan every 0.5 s while it waits:
+    Moving over for the curb: waiting for a gap in the lane to the right
+    (a2 in the way), at 5.4 m/s; the spot moves on with the car.
+- Pulling in: the curb look-ahead follows the planned S-curve; a passing
+  car only stops it if going on would bring them closer. Nearly in but at
+  an angle against the curb: it straightens up from there. Now one smooth
+  move of ~5 s.
+- Trip end: each new trip (pickup and drop-off) ends at the free curb spot
+  nearest the planned end (within 40 m). The passenger waits there; at the
+  route end the AV takes the free spot nearest the destination (before or
+  after), and starts pulling over early enough for its speed.
+- The route keeps a destination: the map line and circle, the trip length
+  and the Route panel go to it, not to the road searched beyond it.
+- Console log: everything printed is also saved to
+  logs/console_<date>_<time>.txt (newest 30 kept).
+- Self-test: also reports metres from Pull Over to the stop, and how far
+  from the waiting passenger the AV stopped (checks: <= 100 m, <= 8 m).
+- Fake world (before -> after): curb lane full of traffic, Pull Over from
+  the left lane: 80-320 m -> 40-80 m; pickup: stopped 0-40 m from the
+  passenger -> within 1 m; pull-in: 10+ s crawl -> ~5 s.
+- Tests: 121 (new: waiting car in the lane, dense traffic x4, smooth
+  pull-in x2, next pickup at a free spot x3).
+
+TODO / NEXT TIME
+----------------
+[ ] Merge #47, git pull, restart CarlaUE4.
+[ ] Pull Over in heavy traffic from both lanes: does it get in quickly?
+[ ] Let it do a few pickups: does it stop right by the waiting person?
+    Does the map route end at them?
+[ ] Send the newest logs/console_*.txt (and selftest_report.txt from
+    python tools/carla_selftest.py).
+==========================================================================

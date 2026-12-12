@@ -312,6 +312,8 @@ def _resolve_path(path: str) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     options = build_argument_parser().parse_args(argv)
+    from autosim import console_log
+    console_log.start()
     return ExperimentRunner(options).run()
 
 

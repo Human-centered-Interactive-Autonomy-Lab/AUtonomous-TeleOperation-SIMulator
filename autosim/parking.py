@@ -210,6 +210,18 @@ def pull_in_lateral(s: float, start_s: float, end_s: float, from_d: float, to_d:
     return from_d + (to_d - from_d) * smoothstep((s - start_s) / (end_s - start_s))
 
 
+def pull_in_pose(s: float, start_s: float, end_s: float, from_d: float, to_d: float) -> Tuple[float, float]:
+    """(d, heading in degrees) of the rear axle at ``s`` on a forward pull-in."""
+    if end_s <= start_s or s >= end_s:
+        return to_d, 0.0
+    if s <= start_s:
+        return from_d, 0.0
+    length = end_s - start_s
+    u = (s - start_s) / length
+    slope = (to_d - from_d) * 6.0 * u * (1.0 - u) / length
+    return pull_in_lateral(s, start_s, end_s, from_d, to_d), math.degrees(math.atan(slope))
+
+
 def pull_in_length(car: Car, shift: float) -> float:
     """Shortest S-curve that moves the car ``shift`` metres sideways using at most about
     60 % of full steering (its sharpest bend, at both ends, is 6 * shift / length^2)."""

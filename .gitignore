@@ -7,3 +7,4 @@ screenshots/
 .venv/
 venv/
 selftest_report.txt
+logs/
