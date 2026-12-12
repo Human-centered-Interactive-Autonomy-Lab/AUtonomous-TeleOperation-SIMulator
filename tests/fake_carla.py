@@ -8,7 +8,8 @@ No intersections.  The AV and background cars are simple kinematic cars:
   tracks the target speed (2.5 m/s^2 up, up to 6 m/s^2 down) and, like BasicAgent with
   ``use_bbs_detection``, brakes for any vehicle whose outline is on its path;
 * background cars drive their lane at a cruise speed (or the Traffic Manager's desired
-  speed), stop behind whatever is in front of them and can change lanes when told.
+  speed) with its lane offset, stop behind whatever is in front of them (by its real
+  size; not for the actors they were told to ignore) and can change lanes when told.
 
 Used by tests/test_realistic_driving.py.
 """
@@ -69,7 +70,7 @@ carla.VehicleDoor = types.SimpleNamespace(RR="rr")
 carla.TrafficLightState = types.SimpleNamespace(Green="green", Red="red", Yellow="yellow")
 carla.VehicleLightState = lambda value=0: value
 carla.VehicleLightState.LeftBlinker, carla.VehicleLightState.RightBlinker = 1, 2
-carla.CityObjectLabel = types.SimpleNamespace(Car="car")
+carla.CityObjectLabel = types.SimpleNamespace(Car="car", Buildings="buildings", Vegetation="vegetation")
 carla.command = types.SimpleNamespace(DestroyActor=lambda actor: actor)
 
 LANES = {-1: (1.75, 0.0, "driving", 3.5), -2: (5.25, 0.0, "driving", 3.5), -3: (8.0, 0.0, "parking", 2.5),
@@ -177,6 +178,8 @@ class Vehicle:
         self.bounding_box = types.SimpleNamespace(extent=Location(2.3, 1.0, 0.75))
         self.is_alive, self.static = True, False
         self.target_lane = lane
+        self.offset, self.ignore = 0.0, set()      # Traffic Manager: lane offset (+ right), actors not braked for
+        self.autopilot_calls = []
 
     # actor interface
     def get_location(self):
@@ -202,7 +205,11 @@ class Vehicle:
         pass
 
     def set_autopilot(self, on, port=None):
-        pass
+        self.autopilot_calls.append(on)
+
+    def set_transform(self, transform):
+        self.loc = Location(transform.location.x, transform.location.y, transform.location.z)
+        self.yaw = transform.rotation.yaw
 
     def destroy(self):
         self.is_alive = False
@@ -222,7 +229,10 @@ class Vehicle:
                 self.loc = Location(self.loc.x, LANES[self.lane][0])
         self.v = max(target, self.v - 6.0 * dt) if self.v > target else min(target, self.v + 2.5 * dt)
         h = math.radians(self.yaw)
-        self.loc = Location(self.loc.x + self.v * math.cos(h) * dt, self.loc.y)
+        # Steering to its lane offset: sideways at most ~0.6 x its speed (no crabbing at a standstill).
+        want = LANES[self.lane][0] + self.offset * (1.0 if self.lane < 0 else -1.0)
+        side = max(-0.6 * self.v * dt, min(0.6 * self.v * dt, want - self.loc.y))
+        self.loc = Location(self.loc.x + self.v * math.cos(h) * dt, self.loc.y + side)
 
 
 class Ego(Vehicle):
@@ -300,6 +310,12 @@ class TrafficManager:
 
     def set_desired_speed(self, car, kmh):
         car.desired = kmh
+
+    def vehicle_lane_offset(self, car, offset):
+        car.offset = offset
+
+    def collision_detection(self, car, other, detect):
+        (car.ignore.discard if detect else car.ignore.add)(other.id)
 
     def vehicle_percentage_speed_difference(self, car, percent):
         car.desired = None
@@ -388,18 +404,29 @@ class World:
         return car
 
     def gap_ahead(self, car, lane, behind=0.0):
-        """Free metres ahead of ``car`` in ``lane`` (bumper to bumper), or None if clear for 60 m."""
-        y = LANES[lane][0]
+        """Free metres ahead of ``car`` in ``lane`` (bumper to bumper, by the outlines'
+        real sizes), or None if clear for 60 m.  In its own lane: where it really is."""
+        y = car.loc.y if lane == car.lane else LANES[lane][0]
         direction = 1.0 if lane < 0 else -1.0
+        mine = car.bounding_box.extent
         best = None
         for other in self.vehicles() + self.props:
-            if other is car or abs(other.get_location().y - y) > 1.8:
+            theirs = other.bounding_box.extent
+            if other is car or other.id in car.ignore or abs(other.get_location().y - y) > mine.y + theirs.y + 0.2:
                 continue
             ahead = (other.get_location().x - car.loc.x) * direction
             if -behind < ahead < 60.0:
-                gap = ahead - 2 * 2.3
+                gap = ahead - mine.x - theirs.x
                 best = gap if best is None else min(best, gap)
         return best
+
+    def cast_ray(self, start, end):
+        """Like CARLA's: what the line from ``start`` to ``end`` passes through; here only
+        the ``buildings`` (x-ranges standing on the whole road) of a test."""
+        return [types.SimpleNamespace(location=Location(x, start.y + (end.y - start.y) * (x - start.x) /
+                                                        ((end.x - start.x) or 1e-9), 1.0),
+                                      label=carla.CityObjectLabel.Buildings)
+                for x in getattr(self, "buildings", []) if min(start.x, end.x) < x < max(start.x, end.x)]
 
 
 def install():

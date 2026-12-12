@@ -6,8 +6,10 @@ and measures what matters for realism:
   * collisions of the AV (and what with),
   * how close the AV came to other vehicles while pulling over,
   * lane changes in or right next to intersections,
-  * background cars that disappeared (CARLA deleting them),
-  * background cars standing still for a long time (stuck traffic),
+  * background cars that disappeared (CARLA deleting them), and any that vanished or
+    jumped elsewhere while the AV's cameras could see them,
+  * background cars standing still for a long time, and why (a queue or a red light is
+    fine; no reason a driver would wait for is stuck traffic),
   * the map's parked cars: how many were replaced by real parked vehicles.
 
 It ends with PASS / FAIL lines and writes the same text to a report file.
@@ -83,7 +85,9 @@ def main() -> int:
     npc_ids = {car.id for car in sim._npc_cars}
     lost = 0
     standing = {}                    # npc id -> since when it stands
-    long_stands = {}                 # npc id -> longest stand (s)
+    long_stands = {}                 # npc id -> (longest stand (s), why it stood then)
+    last_spot = {}                   # npc id -> where it was last tick
+    in_view = []                     # background cars that vanished / jumped where the cameras could see
     av_waits = {}                    # waiting_for -> longest (s)
     av_wait_since = None
     route_m_at = []
@@ -157,16 +161,27 @@ def main() -> int:
             if car_id not in world_ids:
                 lost += 1
                 npc_ids.discard(car_id)
+                if car_id in last_spot and not sim._out_of_sight(last_spot[car_id]):
+                    in_view.append("{:.0f}s removed {:.0f} m from the AV".format(
+                        now - start, last_spot[car_id].distance(sim.ego.get_location())))
         npc_ids |= alive
         for car in sim._npc_cars:
             try:
                 velocity = car.get_velocity()
+                spot = car.get_location()
                 red = car.is_at_traffic_light() and car.get_traffic_light_state() == carla.TrafficLightState.Red
             except RuntimeError:
                 continue
+            before = last_spot.get(car.id)
+            if before is not None and spot.distance(before) > 25.0 and not sim._out_of_sight(before):
+                in_view.append("{:.0f}s jumped {:.0f} m, {:.0f} m from the AV".format(
+                    now - start, spot.distance(before), before.distance(sim.ego.get_location())))
+            last_spot[car.id] = spot
             if math.hypot(velocity.x, velocity.y) < 0.3 and not red:
                 standing.setdefault(car.id, now)
-                long_stands[car.id] = max(long_stands.get(car.id, 0.0), now - standing[car.id])
+                stood = now - standing[car.id]
+                if stood > 60.0 and stood > long_stands.get(car.id, (0.0, ""))[0] + 5.0:
+                    long_stands[car.id] = (stood, sim._npc_wait_reason(car) or "no visible reason")
             else:
                 standing.pop(car.id, None)
         time.sleep(max(0.0, tick - (time.monotonic() - now)))
@@ -185,10 +200,17 @@ def main() -> int:
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
-    stuck = sorted(((t, i) for i, t in long_stands.items() if t > 60.0), reverse=True)
+    waiting = ("red light", "queue", "the AV's turn", "cross traffic", "AV")
+    stuck = sorted(((t, why) for t, why in long_stands.values() if why not in waiting), reverse=True)
+    waited = sorted(((t, why) for t, why in long_stands.values() if why in waiting), reverse=True)
     say("Background cars that disappeared: {}".format(lost))
-    say("Background cars standing over 60 s (not at a red light): {}{}".format(
-        len(stuck), "  (longest {:.0f} s)".format(stuck[0][0]) if stuck else ""))
+    say("Background cars that vanished or jumped in sight of the AV: {}".format(len(in_view)))
+    for entry in in_view[:10]:
+        say("   " + entry)
+    say("Background cars standing over 60 s, waiting like drivers do: {}{}".format(
+        len(waited), "  (" + ", ".join("{} {:.0f} s".format(why, t) for t, why in waited[:5]) + ")" if waited else ""))
+    say("Background cars standing over 60 s for no such reason (stuck): {}{}".format(
+        len(stuck), "  (" + ", ".join("{} {:.0f} s".format(why, t) for t, why in stuck[:5]) + ")" if stuck else ""))
     say("AV longest waits: " + (", ".join("{} {:.0f} s".format(k, v) for k, v in
                                           sorted(av_waits.items(), key=lambda kv: -kv[1])) or "none"))
     say("")
@@ -198,6 +220,7 @@ def main() -> int:
         ("every pull-over finished", all(r.startswith("pulled over") and "COLLISION" not in r for r, _, _ in pulls)),
         ("no lane changes in / next to intersections", not lane_changes_near_junction),
         ("no background cars disappeared", lost == 0),
+        ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),
         ("the AV made progress", distance > 200.0),
     ]
