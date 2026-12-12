@@ -299,33 +299,43 @@ LANE_CHANGE_GAP_AHEAD_METERS: float = 8.0      # plus 1 m per m/s of our speed
 LANE_CHANGE_GAP_BEHIND_METERS: float = 10.0    # at least; more for faster cars closing in
 LANE_CHANGE_TIME_GAP_SECONDS: float = 3.0      # time a car behind needs to catch up
 
-# Behind a stopped car (not a queue at a light) for this long: pass it in the
-# next lane in our direction (left first), then go back to the route's lane.
-KEEP_RIGHT: bool = True                  # drive in the rightmost lane except to pass / for a turn
+# The AV stays in the lane it is in.  It changes lanes only to get around
+# something blocking its lane (a stopped car, a parked car, an obstacle: into
+# the free lane going its way, left or right), when a turn ahead cannot be made
+# from its lane, or to reach the curb when pulling over -- never in or near an
+# intersection (above).  After going around something it stays in the new lane.
+# Behind a stopped car (not a queue at a light) for OVERTAKE_AFTER_SECONDS: pass it.
+KEEP_RIGHT: bool = False                 # True: always move back to the rightmost lane (old behaviour)
 OVERTAKE_STOPPED_VEHICLES: bool = True
 OVERTAKE_AFTER_SECONDS: float = 3.0
 TURN_LANE_WAIT_SECONDS: float = 15.0     # cannot get into a turn's lane: take this lane's way instead
 # Following traffic (AV mode): smooth, like a careful driver -- no brake-and-go.
 FOLLOW_TIME_GAP_SECONDS: float = 1.6     # time gap to the car ahead
 FOLLOW_MIN_GAP_METERS: float = 3.0       # bumper to bumper when stopped behind it
-FOLLOW_PASS_GAP_METERS: float = 6.0      # ... behind a parked / broken-down car (room to pass)
+FOLLOW_PASS_GAP_METERS: float = 8.0      # ... behind a parked / broken-down car (room to pass)
 FOLLOW_COMFORT_DECEL_MPS2: float = 2.0   # slow down for it no harder than this
 
-# Pulling over: the stop spot at the curb must be free (no parked car, obstacle
-# or person); otherwise the AV pulls forward to the next free spot.
-CURB_SPOT_CHECK_AHEAD_METERS: float = 25.0     # start checking this far before the spot
-CURB_SPOT_SEARCH_METERS: float = 60.0          # look this far ahead for a free spot
-CURB_SPOT_MARGIN_METERS: float = 2.0           # free space before and after the car
+# Pulling over (Pull Over, and at the end of the route): the AV drives on in its
+# lane, by all the rules, until the nearest stretch of curb where it fits -- not in
+# or next to an intersection, not taken by a parked car, obstacle or person -- then
+# steers itself in: forward into a long enough gap, or a parallel park (reversing)
+# into a single space between parked cars.  It never stops in the street to wait.
+CURB_SPOT_SEARCH_METERS: float = 150.0         # look this far ahead for a free spot (again as it drives)
+CURB_SPOT_MARGIN_METERS: float = 2.0           # (operator lane changes: room kept to a standing car)
+CURB_SPOT_MAX_BEND_DEG: float = 10.0           # no parking on a bend sharper than this
+CURB_SEARCH_SPEED_MPH: float = 15.0           # driving on in the lane, looking for a free spot
+CURB_CLEAR_BEFORE_INTERSECTION_METERS: float = 10.0   # no stopping this close before one (~30 ft)
+CURB_CLEAR_AFTER_INTERSECTION_METERS: float = 6.0     # ... or after one (~20 ft)
+PARALLEL_PARKING: bool = True                  # back into single spaces between parked cars
+PARK_MAX_WHEEL_ANGLE_DEG: float = 35.0         # steering lock used while parking (like a real car)
+PARKING_MAX_SECONDS: float = 45.0              # straightening up in the spot: at most this long ...
+PARKING_MAX_MOVES: int = 8                     # ... and this many forward / back moves
+PULL_OVER_DECEL_MPS2: float = 2.5              # slowing down for the spot
+PULL_OVER_FOLLOW_GAP_METERS: float = 10.0      # looking for a spot: stop this far behind standing traffic
 CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors left by killed runs
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)
 REMOVE_PARKED_CARS_IN_DRIVING_LANES: bool = True   # map parked cars standing in a lane are removed
 START_CLEARANCE_METERS: float = 3.0           # the AV starts at least this far from a parked car
-CURB_SPOT_ENTRY_METERS: float = 11.0           # plus this much free behind it, to drive into it
-CURB_APPROACH_METERS: float = 10.0             # steer to the curb only this close to the spot
-CURB_SPOT_GIVE_UP_METERS: float = 300.0        # no free spot within this: ask the operator
-CURB_SEARCH_SPEED_MPH: float = 15.0           # driving on in the lane, looking for a free spot
-CURB_CLEAR_BEFORE_INTERSECTION_METERS: float = 10.0   # no stopping this close before one (~30 ft)
-CURB_CLEAR_AFTER_INTERSECTION_METERS: float = 6.0     # ... or after one (~20 ft)
 
 # Background traffic (CARLA's Traffic Manager and walker AI).
 DEFAULT_TRAFFIC_VEHICLES: int = 20           # scenes without a "traffic" entry get this much
@@ -368,12 +378,9 @@ AV_QUEUE_ASK_SECONDS: float = 90.0     # queued in traffic that does not move: t
 SOFT_STOP_BRAKE: float = 0.5
 EMERGENCY_STOP_BRAKE: float = 1.0
 
-# Pull over: drive slowly this far ahead while shifting to the road edge.
-# Never inside an intersection: with one in that stretch, the AV crosses it
-# first (normal rules) and stops this far past it.
+# Pull over: the speed for the last metres into the spot, and the gap left to the
+# curb (about a foot, like a driver parking at the curb).
 PULL_OVER_SPEED_MPH: float = 6.0
-PULL_OVER_DISTANCE_METERS: float = 18.0
-PULL_OVER_MIN_DISTANCE_METERS: float = 6.0     # shortest pull-over (obstacle close ahead)
 PULL_OVER_EDGE_MARGIN_METERS: float = 0.3    # pulled over: gap kept to the curb (road edge)
 
 # End of the route: start pulling over this far before the end (but only
@@ -383,6 +390,7 @@ PULL_OVER_EDGE_MARGIN_METERS: float = 0.3    # pulled over: gap kept to the curb
 ROUTE_END_PULL_OVER_START_METERS: float = 40.0
 ROUTE_END_CLEAR_OF_JUNCTION_METERS: float = 20.0
 ROUTE_END_MAX_EXTENSION_METERS: float = 60.0
+ROUTE_END_SPOT_WINDOW_METERS: float = 30.0   # the route-end curb spot: from this far before the end
 
 # At the end of the route a passenger gets out on the curb side, walks to the
 # sidewalk and away, and disappears.  The route is complete once they are gone.

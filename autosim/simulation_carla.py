@@ -28,6 +28,7 @@ it re-sends its own controls every tick and would override braking (the
 "car accelerates after E-STOP" problem of earlier prototypes).
 """
 
+import bisect
 import math
 import os
 import random
@@ -38,7 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy
 
-from autosim import settings
+from autosim import parking, settings
 from autosim.scene import ActorSpec, Placement, RouteSpec, Scene
 from autosim.simulation import CameraRequest, DrivingMode, Simulation, VehicleState
 
@@ -89,10 +90,8 @@ class _Route:
         return self.cumulative[-1]
 
     def index_at(self, route_m: float) -> int:
-        for index, distance in enumerate(self.cumulative):
-            if distance >= route_m:
-                return index
-        return len(self.cumulative) - 1
+        """The first waypoint at or past ``route_m`` (the last one past the end)."""
+        return min(bisect.bisect_left(self.cumulative, route_m), len(self.cumulative) - 1)
 
     def project(self, x: float, y: float, near_index: Optional[int] = None, window: int = 60) -> Tuple[float, float, int]:
         """(route_m, lateral metres to the right, nearest index) of a map point."""
@@ -191,9 +190,7 @@ class CarlaSimulation(Simulation):
         self._overtaking: Optional[int] = None      # id of the stopped vehicle / obstacle being passed
         self._keep_lane_until_m: Optional[float] = None  # an operator's lane change: stay in it until here
         self._stuck_behind_since: Optional[float] = None
-        self._curb_pending = False                  # pulling over: not yet in the curb lane
         self._hazard_vehicle: Optional[Any] = None   # the vehicle BasicAgent is braking for
-        self._next_curb_check = 0.0
         self._resume_when_clear: Optional[bool] = None   # Resume AV asked while a passenger was at the car
         self._blinker: Optional[str] = None          # turn signal now on: "left", "right" or None
         self._lane_changed: Tuple[float, str] = (0.0, "")   # when and to which side the last lane change was
@@ -219,13 +216,11 @@ class CarlaSimulation(Simulation):
         self._front_hit: Tuple[float, float, bool] = (0.0, 99.0, False)   # front sensors: (when, metres, vehicle?)
         self._offset_changes: List[Tuple[float, int]] = []   # (route_m, lanes): where the plan's lane offset changes
         self._pass_from_lane: Optional[int] = None  # passing a parked car: the lane it is in
-        self._curb_offset: Optional[float] = None   # pulling over: how far right of the lane centre the curb stop is
-        self._curb_offset_for = 0.0                 # ... for this stop point (route_m)
-        self._creep_m = 0.0                         # rolled on past the stop point to reach the curb
-        self._searching_curb = False                # the curb is taken here: driving on to find a spot
+        self._parking: Optional[Dict[str, Any]] = None   # pulling over: the spot and how far into it
+        self._pull_out: Optional[Dict[str, Any]] = None  # parked: steer back into the lane when leaving
+        self.last_pull_over: Optional[Dict[str, Any]] = None   # how the last pull-over ended (curb gap...)
         self._turn_lane_wait_since: Optional[float] = None   # waiting to get into the lane for a turn
         self._agent_offset = 0.0                    # the offset BasicAgent follows now
-        self._pull_over_started_m = 0.0             # where the search for a curb spot began
         self._wanted_cars = 0
         self._wanted_walkers = 0
         self._next_traffic_check = 0.0
@@ -313,6 +308,8 @@ class CarlaSimulation(Simulation):
         self.lane_return_at_m = None
         self.route_finishing = False
         self.curb_after_m = None
+        self._parking = self._pull_out = None
+        self.last_pull_over = None
         self.passenger_dropped = False
         self.passenger_look = ""
         self.dropoff = None
@@ -445,108 +442,15 @@ class CarlaSimulation(Simulation):
             return carla.VehicleControl(throttle=0.0, brake=brake, hand_brake=stopped)
 
         if mode == DrivingMode.PULLING_OVER:
-            if self.curb_after_m is None:
-                self._update_lane()
-                self._reach_curb_lane()
-                if self._curb_pending and self.state.route_traveled_m >= self.pull_over_end_m - 12.0:
-                    # Not in the curb lane yet (traffic beside us): pull forward until it is safe.
-                    self.pull_over_end_m = self.state.route_traveled_m + 15.0
-                    self._extend_route_to(self.pull_over_end_m + 10.0)
-                self._check_curb_spot()
-                if self._searching_curb:
-                    self.state.waiting_for = "free spot at the curb"
-                if self._curb_offset is not None and self._curb_offset_for != self.pull_over_end_m:
-                    self._curb_offset = self._curb_offset_at(self.pull_over_end_m)   # the spot moved on
-                    self._curb_offset_for = self.pull_over_end_m
-                if self._curb_offset is not None:
-                    # Along the lane's centre past parked cars; to the curb only into the free spot,
-                    # and gradually (over ~6 m), like a driver -- not a swerve.
-                    remaining = self.pull_over_end_m - self.state.route_traveled_m
-                    approach = self._curb_approach_m()
-                    near = remaining < approach
-                    share = max(0.0, min(1.0, (approach - remaining) / (0.75 * approach)))
-                    wanted = round(self._curb_offset * share, 2)
-                    if abs(wanted - self._agent_offset) >= 0.05 or (wanted == 0.0) != (self._agent_offset == 0.0):
-                        self.agent.set_offset(wanted)
-                        self._agent_offset = wanted
-                    mph = settings.PULL_OVER_SPEED_MPH if near else settings.CURB_SEARCH_SPEED_MPH
-                    pull_kmh = min(self.target_speed_mph, mph) * MPH_TO_KMH
-                    self._set_speed(pull_kmh)
-            if self.state.route_traveled_m >= self.pull_over_end_m - 1.0 and self._curb_offset is not None \
-                    and self.curb_after_m is None and self._creep_to_curb():
-                pass                                      # not at the curb yet: roll on a little
-            elif (self.state.route_traveled_m >= self.pull_over_end_m or self.agent.done()) and \
-                    self.curb_after_m is None and self._curb_offset is None:
-                # Not even in the curb lane yet (traffic beside us): never stop in the street --
-                # drive on and get over when it is safe.
-                self.pull_over_end_m = self.state.route_traveled_m + 15.0
-                self._extend_route_to(self.pull_over_end_m + 10.0)
-            elif self.state.route_traveled_m >= self.pull_over_end_m or self.agent.done():
-                if stopped:
-                    ego = self.ego.get_location()
-                    _, lateral, index = self.route.project(ego.x, ego.y, near_index=self.route_index)
-                    width = self.route.waypoints[index].lane_width or 3.5
-                    if self._curb_offset is not None:
-                        print("[carla] Pulled over {:.1f} m from the curb.".format(max(0.0, self._curb_offset - (
-                            lateral - self.lane_offset * width)) + settings.PULL_OVER_EDGE_MARGIN_METERS))
-                    self.set_hazard_lights(True)
-                    if self.route_finishing and self.route_end_action == "pickup":
-                        self.route_finishing = False
-                        self.mode = DrivingMode.PICKING_UP
-                        self._start_boarding()
-                    elif self.route_finishing:
-                        self.route_finishing = False
-                        self.mode = DrivingMode.DROPPING_OFF if self._start_dropoff() else DrivingMode.ROUTE_COMPLETE
-                    else:
-                        self.mode = DrivingMode.PULLED_OVER
-                return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-            if self.curb_after_m is not None:     # an intersection first: cross it like normal driving
-                if self.state.route_traveled_m >= self.curb_after_m:
-                    self.curb_after_m = None
-                    self._steer_to_curb()
-                else:
-                    held = self._traffic_rules()
-                    if held is not None:
-                        return held
-            else:
-                # Stop signs, lights and right of way apply while looking for a spot too (the
-                # search can lead through an intersection); never faster than pulling over.
-                mph = settings.PULL_OVER_SPEED_MPH if self._curb_offset is not None and \
-                    self.pull_over_end_m - self.state.route_traveled_m < self._curb_approach_m() \
-                    else settings.CURB_SEARCH_SPEED_MPH
-                held = self._traffic_rules(cap_kmh=min(self.target_speed_mph, mph) * MPH_TO_KMH)
-                if held is not None:
-                    return held
-            # Moving toward the curb: still stop for an obstacle and wait for pedestrians.
-            if self._tick_count % OBSTACLE_CHECK_EVERY_TICKS == 0:
-                blocking, self._yielding = self._scan_path()
-                if blocking is not None:       # only if we would reach it before our stop point
-                    spot = blocking.get_location()
-                    box = getattr(blocking, "bounding_box", None)
-                    reach_m = self.route.project(spot.x, spot.y, near_index=self.route_index)[0] - \
-                        self.ego.bounding_box.extent.x - (box.extent.x if box is not None else 0.5) - 1.0
-                    if reach_m > self.pull_over_end_m:
-                        blocking = None
-                if blocking is not None:
-                    self.soft_stop("Obstacle detected ahead: {}".format(
-                        self.actor_names.get(blocking.id) or _describe(blocking)))
-                    return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-            if self._yielding:
-                return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-            if self._imminent_collision() is not None:
-                self.state.waiting_for = "vehicle in the way"
-                return carla.VehicleControl(throttle=0.0, brake=1.0)
-            solid = self._solid_ahead()
-            if solid is not None and self.curb_after_m is None and \
-                    solid < self.state.speed_mps ** 2 / (2.0 * 3.0) + 1.5:
-                at_curb = self._curb_offset is not None and self._agent_offset >= 0.8 * self._curb_offset
-                if stopped and at_curb:     # pulled over right behind it
-                    print("[carla] Something right ahead at the curb ({:.1f} m): stopping behind it.".format(solid))
-                    self.pull_over_end_m = min(self.pull_over_end_m, self.state.route_traveled_m)
-                return carla.VehicleControl(throttle=0.0, brake=1.0 if solid < 1.5 else settings.SOFT_STOP_BRAKE)
-            return self.agent.run_step()
+            return self._pull_over_step()
+        return self._drive()
 
-        # --- autonomous -------------------------------------------------------
+    def _drive(self, pulling_over: bool = False):
+        """One step of AV driving along the route: lanes, obstacles, traffic rules, following.
+        ``pulling_over``: looking for a spot at the curb / driving up to it (slower, no
+        route-end pull-over, the route is lengthened rather than ending)."""
+        if self._pull_out is not None:
+            return self._pull_out_step()       # leaving a parking spot first
         while self._offset_changes and self.state.route_traveled_m >= self._offset_changes[0][0]:
             _, lanes = self._offset_changes.pop(0)    # out of an intersection in another lane
             if self.lane_target == self.lane_offset:
@@ -554,7 +458,7 @@ class CarlaSimulation(Simulation):
             self.lane_offset = lanes
         if self.lane_return_at_m is not None and self.state.route_traveled_m >= self.lane_return_at_m:
             self.lane_return_at_m = None
-            self.lane_target = self._keep_right_target()     # back to our side / the right (when safe)
+            self.lane_target = self._lane_to_keep()     # back to our side of the road (when safe)
         self._update_lane()
         if self._pass_from_lane is not None and self._overtaking is not None:
             if self.lane_offset == self._pass_from_lane:
@@ -574,8 +478,9 @@ class CarlaSimulation(Simulation):
                 self._pass_from_lane = None
         elif self._overtaking is None:
             self._pass_from_lane = None
-        if self.lane_offset != 0 and self.lane_target == 0 and self._turn_ahead_needs_route_lane():
-            # Still not back in the route's lane before a turn: wait for a gap rather than turn from it.
+        if self.lane_target != self.lane_offset and not self._parking_lane_change() and \
+                self._turn_ahead_needs_route_lane():
+            # Still not in the lane the turn ahead needs: wait for a gap rather than turn from this one.
             front = self.state.route_traveled_m + self.ego.bounding_box.extent.x
             if any(0.0 < junction["entry_m"] - front < self._lane_change_length() + 6.0
                    for junction in self._route_junctions()):
@@ -593,15 +498,16 @@ class CarlaSimulation(Simulation):
                 return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
         self._turn_lane_wait_since = None
         remaining_m = self.route.end_distance - self.state.route_traveled_m
-        if (not self.route_finishing and remaining_m <= settings.ROUTE_END_PULL_OVER_START_METERS
+        if pulling_over:
+            if remaining_m < 60.0 or self.agent.done():
+                self._extend_route_to(self.state.route_traveled_m + 120.0)   # never runs out while looking
+        elif (not self.route_finishing and remaining_m <= settings.ROUTE_END_PULL_OVER_START_METERS
                 and not any(waypoint.is_junction for waypoint in self.route.waypoints[self.route_index + 1:])):
-            self._pull_over_at_route_end()   # not before the last junction: never drift to the curb inside one
-            return self.agent.run_step()
-        if self.agent.done():        # nothing left to follow: stop where we are
-            self.route_finishing = True
-            self.pull_over_end_m = self.state.route_traveled_m
-            self.mode = DrivingMode.PULLING_OVER
-            return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
+            self._pull_over_at_route_end()   # not before the last junction: never to the curb inside one
+            return self._pull_over_step()
+        elif self.agent.done():        # nothing left to follow
+            self._pull_over_at_route_end()
+            return self._pull_over_step()
         if self._tick_count % OBSTACLE_CHECK_EVERY_TICKS == 0:
             blocking, walker_in_path = self._scan_path()
             if blocking is not None and self._is_parked_car(blocking) and self._pass_parked_car(blocking):
@@ -616,7 +522,7 @@ class CarlaSimulation(Simulation):
         if self._yielding:
             self._note_blocked("pedestrian")
             return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-        held = self._traffic_rules()
+        held = self._traffic_rules(cap_kmh=self._pull_over_speed_cap_kmh() if pulling_over else None)
         if held is not None:
             self._blocked_since = None
             return held
@@ -641,8 +547,11 @@ class CarlaSimulation(Simulation):
             wanted = self.target_speed_mph * MPH_TO_MPS
             if (lead_speed < 0.5 and gap < 15.0) or (lead_speed < max(2.0, 0.4 * wanted) and gap < 20.0):
                 slow_ahead = vehicle                  # stopped / crawling ahead (not just traffic)
+        if self._parking_lane_change():
+            slow_ahead = None                         # heading for a curb spot: no passing now
         self._manage_lanes(slow_ahead if slow_ahead is not None else
-                           (self._hazard_vehicle if reason == "vehicle ahead" and not queued else None))
+                           (self._hazard_vehicle if reason == "vehicle ahead" and not queued
+                            and not self._parking_lane_change() else None))
         return control
 
     def _set_speed(self, kmh: float) -> None:
@@ -654,6 +563,8 @@ class CarlaSimulation(Simulation):
             # steer out and pass it; in a queue, close up like everyone else.
             room = settings.FOLLOW_PASS_GAP_METERS if lead_speed < 0.5 and not self._lead_waiting(vehicle) \
                 else settings.FOLLOW_MIN_GAP_METERS
+            if self.mode == DrivingMode.PULLING_OVER and lead_speed < 0.5:
+                room = max(room, settings.PULL_OVER_FOLLOW_GAP_METERS)    # room to still steer to the curb
             kmh = min(kmh, 3.6 * _following_speed(gap, lead_speed, self.state.speed_mps, room))
         self.agent.set_target_speed(max(0.0, kmh))
 
@@ -2077,9 +1988,12 @@ class CarlaSimulation(Simulation):
         if self.ego is None or self.state.hazard_lights_on:
             return
         wanted = None
-        if self.mode == DrivingMode.PULLING_OVER:
-            wanted = "right"
-        elif self.mode == DrivingMode.AUTONOMOUS and self.route is not None:
+        if self.mode == DrivingMode.PULLING_OVER and self._parking is not None and \
+                (self._parking["spot"] is not None or self._parking["phase"] != "seek"):
+            wanted = "right"                       # heading for the curb spot it found
+        elif self.mode == DrivingMode.AUTONOMOUS and self._pull_out is not None:
+            wanted = "left"                        # leaving the curb
+        elif self.mode in (DrivingMode.AUTONOMOUS, DrivingMode.PULLING_OVER) and self.route is not None:
             changed_at, changed_to = self._lane_changed
             if self.lane_target != self.lane_offset:
                 wanted = "right" if self.lane_target > self.lane_offset else "left"
@@ -2216,17 +2130,18 @@ class CarlaSimulation(Simulation):
             for actor in self._actors_in_path(settings.RESUME_CLEARS_OBSTACLES_WITHIN_METERS, walkers=False):
                 self.ignored_obstacles.add(actor.id)
         self.agent.set_offset(0.0)
-        self._curb_offset, self._agent_offset = None, 0.0
+        self._agent_offset = 0.0
         self.agent.set_target_speed(self.target_speed_mph * MPH_TO_KMH)
+        self._cancel_parking()                # a pull-over in progress is cancelled (part way in: back out)
         if self.mode in (DrivingMode.MANUAL, DrivingMode.PULLED_OVER, DrivingMode.ROUTE_COMPLETE,
-                         DrivingMode.EMERGENCY_STOP):
+                         DrivingMode.EMERGENCY_STOP, DrivingMode.PULLING_OVER, DrivingMode.STOPPING,
+                         DrivingMode.HOLDING):
             self._replan_from_here()
         # Interrupted while pulling over at the route end: plan that pull-over again from here.
         self.route_finishing = False
         self.curb_after_m = None
-        self._curb_pending = False            # a pull-over in progress is cancelled ...
         if self._overtaking is None and self._keep_lane_until_m is None:
-            self.lane_target = self._keep_right_target()   # ... and the car keeps right (lane change when safe)
+            self.lane_target = self._lane_to_keep()   # ... and the car stays in its lane
         self._blocked_since = None
         if self._junction_asked is not None:    # the operator checked the blocked intersection: cross it
             self._junction_asked["cleared"] = True
@@ -2244,6 +2159,16 @@ class CarlaSimulation(Simulation):
     def emergency_stop(self) -> None:
         self.mode = DrivingMode.EMERGENCY_STOP
 
+    # --- pulling over -----------------------------------------------------------
+    #
+    # Pull Over (and the end of the route): the AV drives on -- in its lane, by all the
+    # rules -- while it looks for the nearest free stretch of curb: not in or next to an
+    # intersection, not taken by a parked car, an obstacle or a person.  Once it has one
+    # it gets into the lane next to the curb (when safe) and, for the last metres, steers
+    # itself (autosim/parking.py): an S-curve forward into a long enough gap, or a parallel
+    # park into a single space between parked cars.  It stops only at the curb (or for a
+    # moment beside the space it backs into), about a foot from it.
+
     def pull_over(self) -> None:
         if self.ego is None:
             return
@@ -2253,45 +2178,744 @@ class CarlaSimulation(Simulation):
         if self.mode in (DrivingMode.PULLING_OVER, DrivingMode.PULLED_OVER, DrivingMode.DROPPING_OFF,
                          DrivingMode.PICKING_UP, DrivingMode.ROUTE_COMPLETE):
             return                                  # already pulling over / at the curb: nothing to do
+        if self._pull_out is not None and self._pull_out["phase"] != "out":
+            self.mode = DrivingMode.PULLED_OVER     # still in the spot it was about to leave
+            return
         if self.mode != DrivingMode.AUTONOMOUS:
             self._replan_from_here()                # e.g. after an E-STOP: continue from where the car is
-        traveled, half_length = self.state.route_traveled_m, self.ego.bounding_box.extent.x
-        self.pull_over_end_m = traveled + settings.PULL_OVER_DISTANCE_METERS
-        self._pull_over_started_m = traveled
-        self._searching_curb = False
-        self.curb_after_m = None
-        # Never stop in (or drift to the curb inside) an intersection: if one lies in
-        # the stretch ahead, or the car is in one, drive through it normally first.
-        for junction in self._route_junctions():
-            if junction["exit_m"] <= traveled - half_length:
-                continue                                  # already behind us
-            if junction["entry_m"] > self.pull_over_end_m + half_length:
-                break                                     # beyond where we will stop
-            self.curb_after_m = junction["exit_m"] + half_length
-            self.pull_over_end_m = junction["exit_m"] + settings.PULL_OVER_DISTANCE_METERS
-        # Never into something: stop before the first obstacle or standing car in the
-        # stretch (our lane, the curb lane and the curb), if there is room for that.
-        obstacle = self._pull_over_obstacle(self.pull_over_end_m + 10.0)
-        if obstacle is not None and obstacle[0] < self.pull_over_end_m:
-            stop_m, actor = obstacle
-            self.pull_over_end_m = max(traveled + settings.PULL_OVER_MIN_DISTANCE_METERS, stop_m)
-            print("[carla] Pulling over before the {} ahead.".format(self.actor_names.get(actor.id) or _describe(actor)))
-        if self.curb_after_m is None:
-            self._steer_to_curb()
-        else:
-            print("[carla] Pulling over after the intersection ahead.")
-        if self.agent.done():                    # nothing left to follow: just stop
-            self._replan_from_here(settings.PULL_OVER_DISTANCE_METERS + 10)
-        self.mode = DrivingMode.PULLING_OVER
+        self._start_pull_over()
 
     def _pull_over_at_route_end(self) -> None:
-        """Pull over so the car stops at the curb where the route ends."""
+        """Pull over at the curb where the route ends: the nearest free spot from a little before its end."""
         self.route_finishing = True
-        self.curb_after_m = None          # only called past the last intersection
-        self._steer_to_curb()
-        self.pull_over_end_m = self.route.end_distance
-        self._pull_over_started_m = self.state.route_traveled_m
+        self._start_pull_over(not_before_m=self.route.end_distance - settings.ROUTE_END_SPOT_WINDOW_METERS)
+
+    def _start_pull_over(self, not_before_m: float = 0.0) -> None:
+        self.curb_after_m = None
+        self.pull_over_end_m = self.state.route_traveled_m
+        self._pull_out = None
+        self._parking = {"phase": "seek", "spot": None, "next_search": 0.0, "not_before_m": not_before_m,
+                         "skip_to_m": 0.0, "since": time.monotonic(), "searches": 0}
+        self.agent.set_offset(0.0)
+        self._agent_offset = 0.0
         self.mode = DrivingMode.PULLING_OVER
+        print("[carla] Pulling over: looking for the nearest free spot at the curb.")
+
+    @property
+    def direct_control(self) -> bool:
+        """Is the AV steering itself (parking, leaving a spot, turning around) rather than BasicAgent?"""
+        if self._turnaround is not None or self._pull_out is not None:
+            return True
+        return self._parking is not None and self._parking["phase"] != "seek"
+
+    def _parking_lane_change(self) -> bool:
+        """Is a pull-over steering the lane choice (heading for a curb spot it has found)?"""
+        park = self._parking
+        return self.mode == DrivingMode.PULLING_OVER and park is not None and park["spot"] is not None
+
+    def _pull_over_speed_cap_kmh(self) -> float:
+        """Looking for a spot: no faster than CURB_SEARCH_SPEED_MPH; with one ahead, slowing
+        down so the car is at PULL_OVER_SPEED_MPH where it starts to steer in."""
+        cap = settings.CURB_SEARCH_SPEED_MPH * MPH_TO_MPS
+        park = self._parking
+        if park is not None and park["spot"] is not None:
+            slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+            to_start = max(0.0, park["spot"]["start_m"] - self.state.route_traveled_m)
+            cap = min(cap, math.sqrt(slow * slow + 2.0 * settings.PULL_OVER_DECEL_MPS2 * to_start))
+        return min(self.target_speed_mph * MPH_TO_MPS, cap) * 3.6
+
+    def _pull_over_step(self):
+        park = self._parking
+        if park is None:
+            self._start_pull_over()
+            park = self._parking
+        if park["phase"] == "seek":
+            self._plan_pull_over()
+        if park["phase"] == "seek":
+            control = self._drive(pulling_over=True)
+            if park["spot"] is None and not self.state.waiting_for and self._parking is park:
+                self.state.waiting_for = "looking for a free spot"
+            return control
+        return self._park_step()
+
+    def _plan_pull_over(self) -> None:
+        """Find the nearest free curb spot (again every half second, as things move), keep
+        the one found while it stays free, and take over the steering at its start."""
+        park = self._parking
+        spot = park["spot"]
+        traveled = self.state.route_traveled_m
+        if spot is not None and traveled >= spot["start_m"] - 0.5:
+            if self._begin_parking(spot):
+                return
+            if traveled >= spot["start_m"] + 1.0:        # (a moment to finish a lane change)
+                print("[carla] Not lined up for the curb spot in time; looking further on.")
+                park["spot"], park["next_search"] = None, 0.0
+                park["skip_to_m"] = spot["route_m"] + 1.0
+                spot = None
+        now = time.monotonic()
+        if now < park["next_search"]:
+            return
+        park["next_search"] = now + 0.5
+        car = self._park_car()
+        ready_m, from_d, lanes_to_go = self._pull_over_start()
+        if spot is not None:
+            obstacles = self._route_obstacles(spot["route_m"] - 40.0, spot["route_m"] + 30.0)
+            if self._spot_plan(spot["route_m"], car, obstacles, ready_m - 3.0, from_d, lanes_to_go,
+                               kinds=(spot["kind"],)) is not None:
+                return                                   # still free
+            print("[carla] The curb spot ahead is taken now; looking further on.")
+            park["spot"] = None
+        found = self._find_curb_spot(car, ready_m, from_d, lanes_to_go)
+        park["searches"] += 1
+        if found is None:
+            if park["searches"] == 1:
+                print("[carla] No free curb spot within {:.0f} m yet; driving on in this lane and looking.".format(
+                    settings.CURB_SPOT_SEARCH_METERS))
+            return
+        park["spot"] = found
+        self.pull_over_end_m = found["route_m"]
+        if self.lane_offset != found["lanes"]:
+            self.lane_target = found["lanes"]           # into the lane next to the curb (when safe)
+            self._overtaking, self._keep_lane_until_m = None, None
+        print("[carla] Free curb spot {:.0f} m ahead: {}.".format(
+            found["route_m"] - traveled, "pulling in" if found["kind"] == "drive_in" else
+            "parallel parking into the space between parked cars"))
+
+    def _pull_over_start(self) -> Tuple[float, float, int]:
+        """(route_m where the car can start steering to the curb at the earliest, its place
+        across the curb lane then, lanes it must move right first)."""
+        traveled, speed = self.state.route_traveled_m, self.state.speed_mps
+        slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+        here = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
+        _, curb_lanes = _rightmost_lane(here)
+        lanes_to_go = max(0, curb_lanes - self.lane_offset)
+        ready_m = traveled + max(0.0, speed * speed - slow * slow) / (2.0 * settings.PULL_OVER_DECEL_MPS2) + 1.0
+        ready_m += lanes_to_go * (self._lane_change_length() + 10.0)
+        from_d = 0.0
+        if lanes_to_go == 0 and self.lane_target == self.lane_offset:
+            ego = self.ego.get_location()
+            _, lateral, _ = self.route.project(ego.x, ego.y, near_index=self.route_index)
+            lane = _lanes_over(here, curb_lanes, driving_only=True) if curb_lanes else here
+            if lane is not None:
+                from_d = max(-0.5, min(0.5, lateral - self._lane_lateral(here, lane)))
+        return ready_m, from_d, lanes_to_go
+
+    def _find_curb_spot(self, car, ready_m: float, from_d: float, lanes_to_go: int) -> Optional[Dict[str, Any]]:
+        """The nearest spot (route_m of the car's middle when parked) the car can get into."""
+        park = self._parking
+        traveled = self.state.route_traveled_m
+        last = traveled + settings.CURB_SPOT_SEARCH_METERS
+        self._extend_route_to(last + 40.0)
+        obstacles = self._route_obstacles(traveled - 30.0, last + 30.0)
+        spot_m = max(ready_m + 4.0, park["not_before_m"], park["skip_to_m"])
+        tried: set = set()
+        while spot_m <= last:
+            plan = self._spot_plan(spot_m, car, obstacles, ready_m, from_d, lanes_to_go, tried=tried)
+            if plan is not None:
+                return plan
+            spot_m += 1.0
+        return None
+
+    def _route_obstacles(self, from_m: float, to_m: float) -> List[Tuple[float, float, float, float, float, bool, str]]:
+        """Everything to keep clear of near the route between ``from_m`` and ``to_m``, as
+        (route_m, metres right of the route's lane centre, heading to the route, half length,
+        half width, moving, name): vehicles, people, placed props, the map's parked cars."""
+        route = self.route
+        ego = self.ego.get_location()
+        reach = max(abs(from_m - self.state.route_traveled_m), abs(to_m - self.state.route_traveled_m)) + 20.0
+        window = int(reach / ROUTE_STEP_METERS) + 20
+        near = max(0, self.route_index - int(max(0.0, self.state.route_traveled_m - from_m) / ROUTE_STEP_METERS) - 5)
+        passengers = self._passenger_ids()
+        found, seen = [], {self.ego.id}
+        actors = list(self.world.get_actors().filter("vehicle.*"))
+        actors += [a for a in self.world.get_actors().filter("walker.pedestrian.*") if a.id not in passengers]
+        actors += [a for a in self.spawned if a.id in self.scene_actor_ids]
+        actors += self._parked_near(ego, reach)
+        for actor in actors:
+            if actor.id in seen:
+                continue
+            seen.add(actor.id)
+            try:
+                transform = actor.get_transform()
+                velocity = actor.get_velocity()
+            except RuntimeError:
+                continue
+            location = transform.location
+            if location.distance(ego) > reach:
+                continue
+            route_m, lateral, index = route.project(location.x, location.y, near_index=near, window=window)
+            if not from_m <= route_m <= to_m or abs(lateral) > 25.0:
+                continue
+            box = getattr(actor, "bounding_box", None)
+            walker = actor.type_id.startswith("walker.")
+            if walker or box is None:
+                half_length = half_width = 0.4
+            else:
+                half_length, half_width = max(0.25, box.extent.x), max(0.25, box.extent.y)
+            heading = (transform.rotation.yaw - route.waypoints[index].transform.rotation.yaw + 180.0) % 360.0 - 180.0
+            moving = math.hypot(velocity.x, velocity.y) > (0.2 if walker else 0.5)
+            found.append((route_m, lateral, heading, half_length, half_width, moving,
+                          self.actor_names.get(actor.id) or _describe(actor)))
+        return found
+
+    def _lane_lateral(self, route_waypoint, lane) -> float:
+        """Metres from the route's lane centre to ``lane``'s centre, to the right."""
+        right = route_waypoint.transform.get_right_vector()
+        offset = lane.transform.location - route_waypoint.transform.location
+        return offset.x * right.x + offset.y * right.y
+
+    def _junction_near(self, from_m: float, to_m: float, before: float, after: float) -> bool:
+        """Does the stretch from_m..to_m come within ``before`` metres of an intersection (or
+        ``after`` metres past one)?"""
+        return any(junction["entry_m"] - before < to_m and junction["exit_m"] + after > from_m
+                   for junction in self._route_junctions())
+
+    def _spot_plan(self, spot_m: float, car, obstacles, ready_m: float, from_d: float, lanes_to_go: int,
+                   kinds: Sequence[str] = ("drive_in", "parallel"),
+                   tried: Optional[set] = None) -> Optional[Dict[str, Any]]:
+        """How to get into the curb spot with the car's middle at ``spot_m``, or None if it cannot.
+        With ``tried`` (a search), a space between parked cars is checked at the places that
+        suit backing in (set by the car in front), once per car in front."""
+        route = self.route
+        half = car.half_length
+        if spot_m + half + 10.0 > route.end_distance:
+            return None
+        if self._junction_near(spot_m - half, spot_m + half, settings.CURB_CLEAR_BEFORE_INTERSECTION_METERS,
+                               settings.CURB_CLEAR_AFTER_INTERSECTION_METERS):
+            return None                                    # not in, or right next to, an intersection
+        index = route.index_at(spot_m)
+        waypoint = route.waypoints[index]
+        before = route.waypoints[route.index_at(spot_m - 25.0)]
+        after = route.waypoints[route.index_at(spot_m + 10.0)]
+        if abs(_yaw_change(before, after)) > settings.CURB_SPOT_MAX_BEND_DEG:
+            return None                                    # a bend: not a place to park
+        _, lanes = _rightmost_lane(waypoint)
+        lane = _lanes_over(waypoint, lanes, driving_only=True) if lanes else waypoint
+        if lane is None:
+            return None
+        lane_d = self._lane_lateral(waypoint, lane)
+        curb_d = self._curb_edge(lane)
+        target_d = max(0.0, curb_d - car.half_width - settings.PULL_OVER_EDGE_MARGIN_METERS)
+        traveled = self.state.route_traveled_m
+        standing = [parking.Obstacle(m - spot_m, lateral - lane_d, heading, hl, hw, name=name)
+                    for m, lateral, heading, hl, hw, moving, name in obstacles
+                    if not moving and traveled - 15.0 < m < spot_m + 40.0 and lateral - lane_d - hw < curb_d + 0.2]
+
+        def lane_blocked(start_m: float) -> bool:
+            # Something standing in the lane before the car gets to start_m (it would never get there).
+            low = traveled - spot_m + half
+            if lanes_to_go:
+                low = max(low, start_m - spot_m + half - 15.0)
+            high = start_m - spot_m + half + 1.0
+            for o in standing:
+                along = [c[0] for c in o.corners]
+                across = [c[1] for c in o.corners]
+                if max(along) > low and min(along) < high and max(across) > from_d - car.half_width - 0.3 \
+                        and min(across) < from_d + car.half_width + 0.3:
+                    return True
+            return False
+        end_s = -0.5 * car.wheelbase                       # rear axle when parked (middle at 0)
+        if parking.clearance(car.outline(end_s, target_d, 0.0), standing, moving=False)[0] < \
+                parking.PARK_CLEARANCE_M:
+            return None                                    # the spot itself is taken
+        lane_change_room = lanes_to_go * (self._lane_change_length() + 10.0)
+        plan = {"route_m": spot_m, "lanes": lanes, "target_d": target_d, "curb_d": curb_d, "from_d": from_d}
+        if "drive_in" in kinds:
+            shortest = parking.pull_in_length(car, target_d - from_d)
+            for length in sorted({round(max(1.4 * shortest, 10.0), 1), round(1.15 * shortest, 1),
+                                  round(shortest, 1)}, reverse=True):
+                start_m = spot_m - length
+                if start_m < ready_m or self._junction_near(start_m - half, spot_m + half, 2.0, 2.0) or \
+                        lane_blocked(start_m):
+                    continue
+                if lane_change_room and self._junction_near(start_m - lane_change_room, start_m, settings.
+                                                            LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS, 2.0):
+                    continue
+                poses = parking.pull_in_poses(end_s - length, end_s, from_d, target_d)
+                if parking.path_clear(car, poses, standing, parking.STATIC_CLEARANCE_M, curb_d):
+                    plan.update(kind="drive_in", start_m=start_m, length=length)
+                    return plan
+        if "parallel" not in kinds or not settings.PARALLEL_PARKING:
+            return None
+        # A single space between parked cars: back into it from beside the car in front.
+        ahead = [o for o in standing if half - 0.1 <= min(c[0] for c in o.corners) <= half + 2.5
+                 and max(c[1] for c in o.corners) > target_d - car.half_width + 0.3]
+        if not ahead:
+            return None
+        front = min(ahead, key=lambda o: o.s)
+        if tried is not None:
+            # Where the car ends up in the space matters more than this 1 m search step: try it
+            # with 2.4 m down to 0.7 m left in front (room for the nose to swing in).
+            key = (front.name, round(front.s + spot_m, 1))
+            if key in tried:
+                return None
+            tried.add(key)
+            nose_room = min(c[0] for c in front.corners) - half
+            for room in (2.4, 1.9, 1.4, 1.0, 0.7):
+                plan = self._spot_plan(spot_m + nose_room - room, car, obstacles, ready_m, from_d, lanes_to_go,
+                                       kinds=("parallel",))
+                if plan is not None:
+                    return plan
+            return None
+        left = min(c[1] for c in front.corners)            # the left side of the car in front
+        side_d = min(left - 0.75 - car.half_width, target_d - 0.8)
+        if side_d < -0.4 or left - side_d - car.half_width < 0.45:
+            return None                                    # it sticks out too far into the lane
+        shift = target_d - side_d
+        try:
+            back = parking.parallel_park_length(car.radius, shift)
+        except ValueError:
+            return None
+        side_s = end_s + back                              # rear axle beside the car in front
+        approach = max(6.0, parking.pull_in_length(car, side_d - from_d)) if abs(side_d - from_d) > 0.15 else 6.0
+        start_m = spot_m + (side_s - approach) - end_s
+        stop_m = spot_m + side_s - end_s
+        if start_m < ready_m or self._junction_near(start_m - half, stop_m + half, 2.0, 2.0) or \
+                lane_blocked(start_m):
+            return None
+        if lane_change_room and self._junction_near(start_m - lane_change_room, start_m,
+                                                    settings.LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS, 2.0):
+            return None
+        if not parking.path_clear(car, parking.pull_in_poses(side_s - approach, side_s, from_d, side_d),
+                                  standing, parking.STATIC_CLEARANCE_M, curb_d):
+            return None
+        if not parking.path_clear(car, parking.parallel_park_poses(side_s, side_d, car.radius, shift),
+                                  standing, parking.PARK_CLEARANCE_M, curb_d):
+            return None
+        plan.update(kind="parallel", start_m=start_m, side_s=side_s, side_d=side_d, shift=shift, length=approach)
+        return plan
+
+    def _park_car(self):
+        """The AV's size and steering for parking (wheelbase and wheel lock from its physics)."""
+        cached = getattr(self, "_park_car_cache", None)
+        if cached is not None and cached[0] == self.ego.id:
+            return cached[1]
+        extent = self.ego.bounding_box.extent
+        wheelbase, max_wheel = 1.2 * extent.x, 70.0
+        try:
+            wheels = self.ego.get_physics_control().wheels
+            max_wheel = float(wheels[0].max_steer_angle) or max_wheel
+            front = [(wheels[0].position.x + wheels[1].position.x) / 2, (wheels[0].position.y + wheels[1].position.y) / 2]
+            rear = [(wheels[2].position.x + wheels[3].position.x) / 2, (wheels[2].position.y + wheels[3].position.y) / 2]
+            distance = math.hypot(front[0] - rear[0], front[1] - rear[1])
+            if distance > 50.0:
+                distance /= 100.0                          # given in centimetres
+            if 1.5 < distance < 5.0:
+                wheelbase = distance
+        except (AttributeError, IndexError, RuntimeError, TypeError, ValueError):
+            pass
+        car = parking.Car(extent.x, extent.y, wheelbase, max_wheel, settings.PARK_MAX_WHEEL_ANGLE_DEG)
+        self._park_car_cache = (self.ego.id, car)
+        return car
+
+    def _spot_lane(self, route_m: float, lanes: int):
+        """The lane ``lanes`` right of the route's at ``route_m`` (its waypoint)."""
+        waypoint = self.route.waypoints[self.route.index_at(route_m)]
+        return (_lanes_over(waypoint, lanes, driving_only=True) if lanes else waypoint) or waypoint
+
+    def _spot_frame(self, route_m: float, lanes: int):
+        """The straight road frame at a spot: on the centre of the lane ``lanes`` right of the route's."""
+        index = self.route.index_at(route_m)
+        lane = self._spot_lane(route_m, lanes)
+        forward = lane.transform.get_forward_vector()
+        shift = route_m - self.route.cumulative[index]
+        location = lane.transform.location
+        return parking.Frame(location.x + forward.x * shift, location.y + forward.y * shift,
+                             lane.transform.rotation.yaw)
+
+    def _rear_axle_pose(self, car, frame) -> Tuple[float, float, float]:
+        transform = self.ego.get_transform()
+        forward = transform.get_forward_vector()
+        location = transform.location
+        s, d = frame.local(location.x - forward.x * 0.5 * car.wheelbase, location.y - forward.y * 0.5 * car.wheelbase)
+        return s, d, frame.heading(transform.rotation.yaw)
+
+    def _frame_obstacles(self, frame, radius: float = 30.0) -> List[Any]:
+        """Everything near the car in a spot's road frame (with how it moves)."""
+        ego = self.ego.get_location()
+        passengers = self._passenger_ids()
+        found, seen = [], {self.ego.id}
+        actors = list(self.world.get_actors().filter("vehicle.*"))
+        actors += [a for a in self.world.get_actors().filter("walker.pedestrian.*") if a.id not in passengers]
+        actors += [a for a in self.spawned if a.id in self.scene_actor_ids]
+        actors += self._parked_near(ego, radius)
+        for actor in actors:
+            if actor.id in seen:
+                continue
+            seen.add(actor.id)
+            try:
+                transform = actor.get_transform()
+                velocity = actor.get_velocity()
+            except RuntimeError:
+                continue
+            location = transform.location
+            if location.distance(ego) > radius:
+                continue
+            s, d = frame.local(location.x, location.y)
+            box = getattr(actor, "bounding_box", None)
+            walker = actor.type_id.startswith("walker.")
+            if walker or box is None:
+                half_length = half_width = 0.4
+            else:
+                half_length, half_width = max(0.25, box.extent.x), max(0.25, box.extent.y)
+            vs = velocity.x * frame.fx + velocity.y * frame.fy
+            vd = -velocity.x * frame.fy + velocity.y * frame.fx
+            moving = math.hypot(velocity.x, velocity.y) > (0.2 if walker else 0.5)
+            kind = "person" if walker else "scenery" if self._is_parked_car(actor) or \
+                not actor.type_id.startswith("vehicle.") or actor.id in self.scene_actor_ids else "vehicle"
+            found.append(parking.Obstacle(s, d, frame.heading(transform.rotation.yaw), half_length, half_width,
+                                          moving, self.actor_names.get(actor.id) or _describe(actor), vs, vd, kind))
+        return found
+
+    def _parking_blocked(self, car, pose, wheel: float, forward: bool, obstacles,
+                         curb_d: Optional[float] = None, reach: Optional[float] = None) -> Optional[Any]:
+        """Something the car would come too close to in its next metre or so (moving the way
+        it is going, with this steering): the obstacle (or "curb"), or None."""
+        s, d, psi = pose
+        curb_now = curb_d is None or parking.curb_clear(car, s, d, psi, curb_d, wheel_gap=0.05, overhang=0.3)
+        speed = self.state.speed_mps
+        reach = 0.4 + 0.8 * speed if reach is None else reach
+        sign = 1.0 if forward else -1.0
+        curvature = math.tan(math.radians(wheel)) / car.wheelbase
+        now_gap = parking.clearance(car.outline(s, d, psi), obstacles, moving=False, enough=1.0)[0]
+        travelled, steps = 0.0, max(2, int(reach / 0.2))
+        for _ in range(steps):
+            step = reach / steps
+            travelled += step
+            h = math.radians(psi)
+            s += sign * step * math.cos(h)
+            d += sign * step * math.sin(h)
+            psi += math.degrees(sign * step * curvature)
+            outline = car.outline(s, d, psi)
+            if curb_now and not parking.curb_clear(car, s, d, psi, curb_d, wheel_gap=0.05, overhang=0.3):
+                return parking.Obstacle(s, curb_d + 0.5, 0.0, 1.0, 0.25, name="curb", kind="curb")
+            gap, which = parking.clearance(outline, obstacles, moving=False, enough=1.0)
+            # (never closer than now -- or than a hand's width -- to anything standing)
+            if gap < min(parking.PARK_CLEARANCE_M, now_gap - 0.02) or gap < 0.1:
+                return which
+        t = reach / max(speed, 0.5)
+        for obstacle in obstacles:
+            if obstacle.moving:
+                ahead = obstacle.at(min(1.5, t + 0.5))
+                gap = parking.box_gap(car.outline(s, d, psi), ahead.corners)
+                if min(gap, parking.box_gap(car.outline(*pose), obstacle.corners)) < parking.MOVING_CLEARANCE_M:
+                    return obstacle
+        return None
+
+    def _begin_parking(self, spot: Dict[str, Any]) -> bool:
+        """At the start of the spot: take over the steering if the car is lined up in the curb lane."""
+        if self.lane_offset != spot["lanes"] or self.lane_target != spot["lanes"]:
+            return False
+        car = self._park_car()
+        frame = self._spot_frame(spot["route_m"], spot["lanes"])
+        s, d, psi = self._rear_axle_pose(car, frame)
+        if abs(d) > 0.9 or abs(psi) > 12.0:
+            return False                                   # still changing lanes
+        end_s = -0.5 * car.wheelbase
+        if spot["kind"] == "drive_in":
+            stop_s, stop_d, phase = end_s, spot["target_d"], "drive_in"
+        else:
+            stop_s, stop_d, phase = spot["side_s"], spot["side_d"], "alongside"
+        if stop_s - s < max(2.0, 0.85 * parking.pull_in_length(car, stop_d - d)):
+            return False                                   # too late to steer in smoothly
+        goal = 0.0
+        if spot["kind"] == "parallel":                     # end up in the middle of the space
+            band = [o for o in self._frame_obstacles(frame) if not o.moving and
+                    max(c[1] for c in o.corners) > spot["target_d"] - car.half_width + 0.3]
+            behind = [max(c[0] for c in o.corners) for o in band if max(c[0] for c in o.corners) < 0.0]
+            ahead = [min(c[0] for c in o.corners) for o in band if min(c[0] for c in o.corners) > 0.0]
+            if behind and ahead:
+                goal = 0.5 * (max(behind) + min(ahead))
+        self._parking.update(phase=phase, frame=frame, start_s=s, from_d=d, stop_s=stop_s, stop_d=stop_d, goal=goal,
+                             end_s=end_s, target_d=spot["target_d"], curb_d=spot["curb_d"], kind=spot["kind"],
+                             phase_since=time.monotonic(), blocked_since=None, moves=0, direction=0,
+                             last_direction=0, segment_from=None)
+        try:
+            lane = self._spot_lane(spot["route_m"], spot["lanes"])
+            layout = self._road_layout(lane)
+        except (AttributeError, IndexError, RuntimeError):
+            layout = "?"
+        print("[carla] {}; road here (to the right): {} -> curb {:.1f} m right of the lane centre.".format(
+            "Pulling in to the curb" if phase == "drive_in" else "Stopping beside the space to back into it",
+            layout, spot["curb_d"]))
+        return True
+
+    def _park_step(self):
+        """One step of the AV's own low-speed driving into the spot."""
+        park = self._parking
+        car, frame = self._park_car(), park["frame"]
+        pose = self._rear_axle_pose(car, frame)
+        s, d, psi = pose
+        speed = self.state.speed_mps
+        now = time.monotonic()
+        hold = carla.VehicleControl(throttle=0.0, brake=1.0)
+        obstacles = self._frame_obstacles(frame)
+        phase = park["phase"]
+        slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+
+        if phase in ("drive_in", "alongside"):
+            remaining = park["stop_s"] - s
+            if remaining <= 0.15:
+                if speed > 0.05:
+                    return hold
+                if phase == "drive_in":
+                    return self._next_parking_phase("settle")
+                # Beside the space: back in only once nothing is (or comes) into the way behind.
+                shift = park["target_d"] - d
+                try:
+                    poses = parking.parallel_park_poses(s, d, car.radius, shift)
+                except ValueError:
+                    return self._abort_parking("not lined up beside the space")
+                road_users = [o for o in obstacles if o.kind in ("vehicle", "person")]
+                if any(o.moving and o.s < s and o.vs > 0.3 and -2.5 < o.d < 2.0 and s - o.s < 25.0 for o in road_users) \
+                        or not parking.path_clear(car, poses, road_users, 0.5):
+                    if park["blocked_since"] is None:
+                        park["blocked_since"] = now
+                    self.state.waiting_for = "room to back in"
+                    if now - park["blocked_since"] > 10.0:
+                        return self._abort_parking("traffic behind")
+                    return hold
+                return self._next_parking_phase("reverse_1", rev_from_d=d, shift=shift)
+            wheel = parking.follow_pull_in(car, s, d, psi, speed, park["start_s"], park["stop_s"],
+                                           park["from_d"], park["stop_d"])
+            blocker = self._parking_blocked(car, pose, wheel, True, obstacles, park["curb_d"])
+            if blocker is not None:
+                return self._parking_wait(blocker, abort_after=10.0)
+            park["blocked_since"] = None
+            wanted = min(slow, max(0.5, math.sqrt(2.0 * 1.0 * max(0.0, remaining - 0.1))))
+            throttle, brake = parking.speed_control(speed, wanted)
+            return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake)
+
+        if phase in ("reverse_1", "reverse_2"):
+            if phase == "reverse_1" and d - park["rev_from_d"] >= 0.5 * park["shift"]:
+                phase = park["phase"] = "reverse_2"     # halfway across: the wheel the other way
+            if phase == "reverse_2" and psi >= -1.0:
+                if speed > 0.05:
+                    return hold
+                return self._next_parking_phase("settle")
+            wheel = car.park_wheel_deg if phase == "reverse_1" else -car.park_wheel_deg
+            blocker = self._parking_blocked(car, pose, wheel, False, obstacles, park["curb_d"])
+            if blocker is not None:
+                if blocker.kind in ("scenery", "curb"):    # closer to the car behind than planned
+                    if speed > 0.05:
+                        return hold
+                    return self._next_parking_phase("settle")
+                # Someone in the way (a car stopped behind, a person): wait for them; only just
+                # started backing in, give the space up after a while and drive on.
+                barely = d - park["rev_from_d"] < 0.3 and abs(psi) < 5.0
+                return self._parking_wait(blocker, abort_after=15.0 if barely else None)
+            park["blocked_since"] = None
+            throttle, brake = parking.speed_control(speed, 0.6)
+            return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake, reverse=True)
+
+        # settle: straighten up on the line about a foot from the curb, forward and back
+        target_d = park["target_d"]
+        cs, cd = car.centre(s, d, psi)
+        lined_up = abs(psi) <= 2.5 and abs(target_d - cd) <= 0.12
+        goal = park["goal"]                                 # the middle of the space
+        if now - park["phase_since"] > settings.PARKING_MAX_SECONDS or park["moves"] > settings.PARKING_MAX_MOVES:
+            if speed > 0.05:
+                return hold
+            return self._finish_parking()
+        direction = park["direction"]
+        if direction == 0:
+            if speed > 0.05:
+                return hold
+            toward = 1 if goal > cs else -1
+            options = [toward, -toward] if not park["last_direction"] else [-park["last_direction"],
+                                                                             park["last_direction"]]
+            if lined_up:
+                if abs(goal - cs) <= 0.6:
+                    return self._finish_parking()
+                options = [toward]
+            for option in options:
+                wheel = parking.straighten_up(car, option > 0, s, d, psi, target_d)
+                if self._parking_blocked(car, pose, wheel, option > 0, obstacles, park["curb_d"]) is None:
+                    direction = option
+                    break
+            if direction == 0:
+                return self._finish_parking()              # no room either way: as good as it gets
+            park.update(direction=direction, moves=park["moves"] + 1, segment_from=(s, d))
+        wheel = parking.straighten_up(car, direction > 0, s, d, psi, target_d)
+        blocker = self._parking_blocked(car, pose, wheel, direction > 0, obstacles, park["curb_d"])
+        moved = math.hypot(s - park["segment_from"][0], d - park["segment_from"][1])
+        past_goal = (cs - goal) * direction > 0.3
+        if blocker is not None and blocker.moving:
+            return self._parking_wait(blocker, abort_after=None)
+        if blocker is not None or moved > 3.0 or (lined_up and (abs(goal - cs) <= 0.6 or past_goal)):
+            park["last_direction"], park["direction"] = direction, 0
+            return hold
+        park["blocked_since"] = None
+        throttle, brake = parking.speed_control(speed, 0.5)
+        return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake, reverse=direction < 0)
+
+    def _next_parking_phase(self, phase: str, **values):
+        park = self._parking
+        park.update(phase=phase, phase_since=time.monotonic(), blocked_since=None, direction=0, **values)
+        if phase == "reverse_1":
+            print("[carla] Backing into the space.")
+        return carla.VehicleControl(throttle=0.0, brake=1.0)
+
+    def _parking_wait(self, blocker, abort_after: Optional[float]):
+        """Something is in the way: wait for it (and, driving in, give the spot up after a while)."""
+        park = self._parking
+        now = time.monotonic()
+        if park["blocked_since"] is None:
+            park["blocked_since"] = now
+        self.state.waiting_for = "pedestrian" if blocker.name.startswith("walker") or "person" in blocker.name \
+            else "vehicle in the way" if blocker.moving else "obstacle"
+        if abort_after is not None and now - park["blocked_since"] > abort_after and \
+                (not blocker.moving or park["phase"].startswith("reverse")):
+            return self._abort_parking("{} in the way".format(blocker.name))
+        return carla.VehicleControl(throttle=0.0, brake=1.0)
+
+    def _abort_parking(self, why: str):
+        """Give the spot up and drive on in the lane (looking further on); part way to the
+        curb, steer back into the lane first."""
+        park = self._parking
+        spot = park["spot"]
+        print("[carla] Cannot get into that curb spot ({}); looking further on.".format(why))
+        car = self._park_car()
+        _, d, psi = self._rear_axle_pose(car, park["frame"])
+        if abs(d) > 0.6 or abs(psi) > 5.0:
+            self._pull_out = {"frame": park["frame"], "curb_d": park["curb_d"], "phase": "wait"}
+        park.update(phase="seek", spot=None, next_search=0.0, skip_to_m=spot["route_m"] + 2.0 * car.half_length)
+        self._replan_from_here()
+        return carla.VehicleControl(throttle=0.0, brake=1.0)
+
+    def _finish_parking(self):
+        """At the curb: hazard lights, then drop-off / pick-up / wait for the operator."""
+        park = self._parking
+        car, frame = self._park_car(), park["frame"]
+        s, d, psi = self._rear_axle_pose(car, frame)
+        _, middle_d = car.centre(s, d, psi)
+        if abs(park["target_d"] - middle_d) > 0.6 or abs(psi) > 10.0:
+            # Not really in the spot (still partly in the lane / crooked): never left like that.
+            return self._abort_parking("ended {:.1f} m off the curb line, {:.0f} deg crooked".format(
+                abs(park["target_d"] - middle_d), abs(psi)))
+        gap = park["curb_d"] - max(corner[1] for corner in car.outline(s, d, psi))
+        self.last_pull_over = {"kind": park["kind"], "curb_gap_m": round(gap, 2), "heading_deg": round(psi, 1),
+                               "moves": park["moves"]}
+        print("[carla] Pulled over {:.2f} m ({:.1f} ft) from the curb, {:.0f} deg off straight ({}).".format(
+            gap, gap / 0.3048, abs(psi), "pulled in" if park["kind"] == "drive_in" else "parallel parked"))
+        self._pull_out = {"frame": frame, "curb_d": park["curb_d"], "phase": "wait"}
+        self._parking = None
+        self.pull_over_end_m = self.state.route_traveled_m
+        self.set_hazard_lights(True)
+        if self.route_finishing and self.route_end_action == "pickup":
+            self.route_finishing = False
+            self.mode = DrivingMode.PICKING_UP
+            self._start_boarding()
+        elif self.route_finishing:
+            self.route_finishing = False
+            self.mode = DrivingMode.DROPPING_OFF if self._start_dropoff() else DrivingMode.ROUTE_COMPLETE
+        else:
+            self.mode = DrivingMode.PULLED_OVER
+        return carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True)
+
+    def _cancel_parking(self) -> None:
+        """A pull-over interrupted (operator, E-STOP...): if the car is part way to the curb,
+        it steers back into its lane by itself before driving on."""
+        park = self._parking
+        self._parking = None
+        if park is not None and park.get("frame") is not None and park["phase"] != "seek":
+            self._pull_out = {"frame": park["frame"], "curb_d": park["curb_d"], "phase": "wait"}
+
+    def _pull_out_step(self):
+        """Leaving the curb: wait for a gap in the traffic, back up a little if parked tight,
+        then steer forward into the lane (an S-curve, or out of a tight space the way it
+        went in: wheel left, then right) and hand back to normal driving."""
+        out = self._pull_out
+        car, frame = self._park_car(), out["frame"]
+        pose = self._rear_axle_pose(car, frame)
+        s, d, psi = pose
+        speed = self.state.speed_mps
+        hold = carla.VehicleControl(throttle=0.0, brake=1.0)
+        if out["phase"] in ("wait", "back") and abs(d) < 0.6 and abs(psi) < 5.0:
+            return self._pulled_out()                      # (already in the lane)
+        obstacles = self._frame_obstacles(frame)
+        curb_d = out["curb_d"]
+        lock = car.park_wheel_deg
+        if out["phase"] == "back":                         # parked tight: a little room behind first
+            behind = self._parking_blocked(car, pose, 0.0, False, obstacles, curb_d, reach=0.15)
+            if s > out["back_to"] and behind is None:
+                throttle, brake = parking.speed_control(speed, 0.4)
+                return carla.VehicleControl(throttle=throttle, brake=brake, reverse=True)
+            if speed > 0.05:
+                return hold
+            out["phase"] = "wait"
+        if out["phase"] == "wait":
+            if speed > 0.05:
+                return hold
+            plan = self._pull_out_plan(car, s, d, psi, obstacles, curb_d)
+            if plan is None:
+                if out.get("tries", 0) < 3 and \
+                        self._parking_blocked(car, pose, 0.0, False, obstacles, curb_d, reach=0.3) is None:
+                    out.update(tries=out.get("tries", 0) + 1, phase="back", back_to=s - 1.0)
+                    return hold
+                print("[carla] Parked in too tight to steer out safely; asking the operator.")
+                self._pull_out = None
+                self.soft_stop("Too tight to pull out of the parking spot: use Manual Control")
+                return hold
+            if self._traffic_for_pull_out(frame, s, obstacles) is not None:
+                self.state.waiting_for = "gap in traffic"
+                return hold
+            out.update(plan)
+            print("[carla] Pulling out of the spot.")
+        if out["phase"] == "arcs":
+            if out["arc"] == 1 and d <= out["from_d"] - 0.5 * out["shift"]:
+                out["arc"] = 2                             # halfway out: the wheel the other way
+            if out["arc"] == 2 and psi >= -1.0:
+                return self._pulled_out()
+            wheel = -lock if out["arc"] == 1 else lock
+        else:
+            if s >= out["end_s"] - 0.3 or (abs(d) < 0.25 and abs(psi) < 3.0 and s > out["start_s"] + 2.0):
+                return self._pulled_out()
+            wheel = parking.follow_pull_in(car, s, d, psi, speed, out["start_s"], out["end_s"], out["from_d"], 0.0)
+        blocker = self._parking_blocked(car, pose, wheel, True, obstacles, curb_d)
+        if blocker is not None:
+            self.state.waiting_for = "vehicle in the way" if blocker.moving else "obstacle"
+            if not blocker.moving and speed < 0.05:
+                out["phase"] = "wait"                      # plan again from here
+            return hold
+        slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+        throttle, brake = parking.speed_control(speed, 0.8 if out["phase"] == "arcs" else slow)
+        return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake)
+
+    def _pull_out_plan(self, car, s: float, d: float, psi: float, obstacles, curb_d: float) -> Optional[Dict[str, Any]]:
+        """How to get from the curb back to the lane centre from here, or None (no room)."""
+        shortest = parking.pull_in_length(car, d)
+        for length in (max(10.0, 1.3 * shortest), shortest):
+            poses = parking.pull_in_poses(s, s + length, d, 0.0)
+            if parking.path_clear(car, poses, obstacles, parking.PARK_CLEARANCE_M, curb_d):
+                return {"phase": "s", "start_s": s, "end_s": s + length, "from_d": d}
+        if d > 0.5 and abs(psi) < 6.0:
+            try:
+                back = parking.parallel_park_length(car.radius, d)
+            except ValueError:
+                return None
+            poses = list(reversed(parking.parallel_park_poses(s + back, 0.0, car.radius, d)))
+            if parking.path_clear(car, poses, obstacles, parking.PARK_CLEARANCE_M, curb_d):
+                return {"phase": "arcs", "arc": 1, "from_d": d, "shift": d, "start_s": s}
+        return None
+
+    def _pulled_out(self):
+        """In the lane again: normal driving from here."""
+        self._pull_out = None
+        self._replan_from_here()
+        return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
+
+    def _traffic_for_pull_out(self, frame, s: float, obstacles) -> Optional[Any]:
+        """A vehicle coming along the lane we would pull out into (or just ahead in it)."""
+        for obstacle in obstacles:
+            if not obstacle.moving or not -2.5 < obstacle.d < 2.0:
+                continue
+            ahead = obstacle.s - s
+            if -40.0 < ahead < 0.0 and obstacle.vs > 0.5:
+                return obstacle                            # coming up from behind
+            if 0.0 <= ahead < 12.0:
+                return obstacle
+        return None
 
     def _extend_route_past_junction(self) -> None:
         """Lengthen the route until its last metres are clear of any junction, so it
@@ -2367,153 +2991,6 @@ class CarlaSimulation(Simulation):
                                     dropoff["walker"].get_location().distance(self.ego.get_location()) < 3.5):
             return True
         return self.pickup is not None and self.pickup.get("boarding", False)
-
-    def _check_curb_spot(self) -> None:
-        """Pulling over: if the stop spot at the curb is taken (parked car, obstacle, person),
-        pull forward to the next free spot instead of stopping into it."""
-        if self._curb_pending or self.curb_after_m is not None:
-            return
-        now = time.monotonic()
-        if now < self._next_curb_check or \
-                self.pull_over_end_m - self.state.route_traveled_m > settings.CURB_SPOT_CHECK_AHEAD_METERS:
-            return
-        self._next_curb_check = now + 0.5
-        if self._curb_spot_free(self.pull_over_end_m):
-            return
-        old = self.pull_over_end_m
-        candidate = old
-        obstacle = self._pull_over_obstacle(old - self.state.route_traveled_m + settings.CURB_SPOT_SEARCH_METERS,
-                                            lane_only=True)    # parked cars at the curb are simply passed
-        limit = obstacle[0] if obstacle is not None and obstacle[0] > old else float("inf")
-        found = False
-        for _ in range(int(settings.CURB_SPOT_SEARCH_METERS / ROUTE_STEP_METERS)):
-            candidate += ROUTE_STEP_METERS
-            if candidate > limit:
-                break                                # never past something standing in the way
-            self._extend_route_to(candidate + 10.0)
-            if self._curb_spot_free(candidate):
-                found = True
-                break
-        if found:
-            print("[carla] Curb spot taken; pulling forward {:.0f} m to a free one.".format(candidate - old))
-            self._searching_curb = False
-            self.pull_over_end_m = candidate
-        elif obstacle is not None and candidate > limit:
-            # Something standing in our lane before any free spot: stop in the lane short of it.
-            print("[carla] No free curb spot before the obstacle in the lane ahead; stopping and asking the operator.")
-            self.pull_over_end_m = max(self.state.route_traveled_m, obstacle[0])
-            self._curb_offset = None
-            self.soft_stop("No free spot to pull over before the obstacle ahead")
-        else:
-            if old == self.pull_over_end_m and not self._searching_curb:
-                print("[carla] Curb taken (parked cars); driving on to look for a free spot (never stopping "
-                      "in the street).")
-            self._searching_curb = True
-            self.pull_over_end_m = candidate          # keep driving in the lane; look again from there
-
-    def _curb_spot_free(self, route_m: float) -> bool:
-        """Is there room to stop at the curb here: no car, obstacle or person in the way,
-        and not in (or right next to) an intersection?"""
-        half = self.ego.bounding_box.extent.x
-        for junction in self._route_junctions():     # not in, or too close to, an intersection
-            if junction["entry_m"] - settings.CURB_CLEAR_BEFORE_INTERSECTION_METERS < route_m + half and \
-                    junction["exit_m"] + settings.CURB_CLEAR_AFTER_INTERSECTION_METERS > route_m - half:
-                return False
-        index = self.route.index_at(route_m)
-        waypoint = self.route.waypoints[index]
-        lane = _lanes_over(waypoint, self.lane_offset, driving_only=True) or waypoint
-        forward, right = lane.transform.get_forward_vector(), lane.transform.get_right_vector()
-        shift = route_m - self.route.cumulative[index]            # exactly at route_m, not the nearest point
-        center = lane.transform.location + carla.Location(forward.x * shift, forward.y * shift, 0.0)
-        edge = self._curb_edge(lane) + 1.5     # the curb strip, and cars just beside it (no double parking)
-        passengers = self._passenger_ids()
-        traffic = {car.id for car in self._npc_cars}
-        actors = [a for a in self.world.get_actors().filter("vehicle.*") if a.id != self.ego.id and a.id not in traffic]
-        actors += [a for a in self.world.get_actors().filter("walker.pedestrian.*") if a.id not in passengers]
-        actors += [a for a in self.spawned if a.id in self.scene_actor_ids and a not in actors]
-        actors += self._parked_near(center, 15.0)
-        for actor in actors:
-            if actor.type_id.startswith("vehicle."):
-                velocity = actor.get_velocity()
-                if math.hypot(velocity.x, velocity.y) > 1.0:
-                    continue                     # moving traffic passes; only standing things take the spot
-            offset = actor.get_location() - center
-            along = offset.x * forward.x + offset.y * forward.y
-            side = offset.x * right.x + offset.y * right.y
-            box = getattr(actor, "bounding_box", None)
-            reach = half + (box.extent.x if box is not None else 0.5) + settings.CURB_SPOT_MARGIN_METERS
-            room_behind = reach + settings.CURB_SPOT_ENTRY_METERS       # to drive into the spot
-            if -room_behind < along < reach and -0.5 < side < edge:
-                return False
-        return True
-
-    def _steer_to_curb(self) -> None:
-        """Pull over: move to the rightmost lane (lane change made when safe), then
-        follow the right edge of that lane slowly."""
-        route_waypoint = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
-        _, lanes_to_right = _rightmost_lane(route_waypoint)
-        self.lane_target = lanes_to_right
-        self._overtaking = None
-        self._curb_pending = True
-        self.agent.set_offset(0.0)
-        self._curb_offset, self._agent_offset = None, 0.0
-        self.agent.set_target_speed(min(self.target_speed_mph, settings.INTERSECTION_APPROACH_SPEED_MPH) * MPH_TO_KMH)
-        self._update_lane()
-        self._reach_curb_lane()
-
-    def _reach_curb_lane(self) -> None:
-        """Once in the rightmost lane: drive along its right edge (or the shoulder / parking lane), slowly."""
-        if not self._curb_pending or self.lane_offset != self.lane_target:
-            return
-        self._curb_pending = False
-        self._curb_offset = self._curb_offset_at(self.pull_over_end_m)   # steered to only near the spot
-        try:
-            waypoint = self.route.waypoints[min(self.route.index_at(self.pull_over_end_m), len(self.route.waypoints) - 1)]
-            lane = _lanes_over(waypoint, self.lane_offset, driving_only=True) or waypoint
-            print("[carla] In the curb lane; road here (to the right): {} -> {:.1f} m over to the curb.".format(
-                self._road_layout(lane), self._curb_offset))
-        except (RuntimeError, AttributeError, IndexError):
-            pass
-        # Just got into the curb lane (it may have taken a while): leave room to finish that
-        # lane change and then steer over to the curb gently, before stopping.
-        room = self.state.route_traveled_m + LANE_CHANGE_SKIP_METERS + self._curb_approach_m()
-        if self.pull_over_end_m < room:
-            self.pull_over_end_m = room
-            self._extend_route_to(room + 10.0)
-            self._curb_offset = self._curb_offset_at(self.pull_over_end_m)
-        self._curb_offset_for = self.pull_over_end_m
-        self._creep_m = 0.0
-        self.agent.set_target_speed(min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_KMH)
-
-    def _creep_to_curb(self) -> bool:
-        """At the stop point but not yet against the curb (the car is still moving over):
-        move the stop 2 m on, if that space is free -- at most 8 m in all.  True if moved."""
-        ego = self.ego.get_location()
-        _, lateral, index = self.route.project(ego.x, ego.y, near_index=self.route_index)
-        width = self.route.waypoints[index].lane_width or 3.5
-        short = self._curb_offset - (lateral - self.lane_offset * width)
-        if short <= 0.35 or self._creep_m >= 20.0 or not self._curb_spot_free(self.pull_over_end_m + 2.0):
-            return False
-        self.pull_over_end_m += 2.0
-        self._creep_m += 2.0
-        self._curb_offset_for = self.pull_over_end_m        # (same spot: no new search)
-        self._extend_route_to(self.pull_over_end_m + 10.0)
-        return True
-
-    def _curb_approach_m(self) -> float:
-        """Metres before the stop to start steering to the curb: more the further it is
-        (about 5 m per metre sideways), so the car gets all the way over, smoothly."""
-        offset = self._curb_offset or 0.0
-        return max(settings.CURB_APPROACH_METERS, 4.5 * offset + 2.0)
-
-    def _curb_offset_at(self, route_m: float) -> float:
-        """How far right of our lane's centre the car stands when pulled over at ``route_m``:
-        right against the curb -- past any shoulder / parking lane there -- with
-        PULL_OVER_EDGE_MARGIN_METERS to spare (not half in the traffic lane)."""
-        index = self.route.index_at(route_m)
-        waypoint = self.route.waypoints[min(index, len(self.route.waypoints) - 1)]
-        lane = _lanes_over(waypoint, self.lane_offset, driving_only=True) or waypoint
-        return max(0.0, self._curb_edge(lane) - self.ego.bounding_box.extent.y - settings.PULL_OVER_EDGE_MARGIN_METERS)
 
     def _curb_edge(self, lane) -> float:
         """Metres from ``lane``'s centre to the curb: past every lane at the road's edge that
@@ -2814,7 +3291,8 @@ class CarlaSimulation(Simulation):
         self.route_finishing = False
         self.curb_after_m = None
         self.agent.set_offset(0.0)
-        self._curb_offset, self._agent_offset = None, 0.0
+        self._agent_offset = 0.0
+        self._parking = None                   # (a parked car still steers out of its spot first)
         self.agent.set_target_speed(self.target_speed_mph * MPH_TO_KMH)
         self._follow_route_lane()
         self.set_hazard_lights(False)
@@ -2825,7 +3303,7 @@ class CarlaSimulation(Simulation):
         if enabled:
             self.mode = DrivingMode.MANUAL
             self.manual_input = (0.0, 0.0, settings.MANUAL_COAST_BRAKE, False)
-            self._curb_pending = False
+            self._parking = self._pull_out = None    # the operator drives (into / out of a spot too)
             self._resume_when_clear = None
         elif self.mode == DrivingMode.MANUAL:
             self.mode = DrivingMode.HOLDING
@@ -3318,21 +3796,33 @@ class CarlaSimulation(Simulation):
             lane = following[0]
         return bool(self._way_through(lane, route.index_at(junction["entry_m"])))
 
-    def _keep_right_target(self) -> int:
-        """The lane to drive in (lanes right of the route's lane): the rightmost one going
-        our way, unless a turn ahead cannot be made from there (then the nearest lane that
-        can, the route's own lane at worst)."""
-        if not settings.KEEP_RIGHT or self.route is None:
+    def _lane_to_keep(self) -> int:
+        """The lane to drive in (lanes right of the route's lane): the one the car is in --
+        unless it is oncoming traffic's, or a turn ahead cannot be made from it; then the
+        nearest lane that is right (the route's own lane at worst: it always can).
+
+        With settings.KEEP_RIGHT: the rightmost lane going our way instead (same exceptions)."""
+        if self.route is None:
             return 0
         waypoint = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
-        _, right = _rightmost_lane(waypoint)
-        for lanes in range(right, 0, -1):
-            if not self._turn_ahead_needs_route_lane(lanes):
-                return lanes
-        return 0
+        if settings.KEEP_RIGHT:
+            _, right = _rightmost_lane(waypoint)
+            for lanes in range(right, 0, -1):
+                if not self._turn_ahead_needs_route_lane(lanes):
+                    return lanes
+            return 0
+        lanes = self.lane_offset
+        while lanes != 0:
+            lane = _lanes_over(waypoint, lanes, driving_only=True)
+            if lane is not None and (lane.lane_id > 0) == (waypoint.lane_id > 0) and \
+                    not self._turn_ahead_needs_route_lane(lanes):
+                break
+            lanes += -1 if lanes > 0 else 1
+        return lanes
 
     def _manage_lanes(self, hazard_vehicle: Optional[Any]) -> None:
-        """AV mode: pass a stopped car in the next lane, then go back to the route's lane."""
+        """AV mode: pass a stopped car in the next lane going our way (and stay in that lane);
+        get into the lane a turn ahead needs.  No other lane changes."""
         now = time.monotonic()
         if self._overtaking is not None or self._keep_lane_until_m is not None:
             passed = True
@@ -3349,11 +3839,11 @@ class CarlaSimulation(Simulation):
             if passed or self._turn_ahead_needs_route_lane():
                 self._overtaking = None
                 self._keep_lane_until_m = None
-                self.lane_target = self._keep_right_target()     # keep right except to pass
-        elif not self._curb_pending and self.lane_target == self.lane_offset and self._tick_count % 10 == 0:
-            # Keep right (the lane a turn ahead needs, if that is another one): so right turns
-            # are made from -- and end in -- the right lane, and pulling over starts there.
-            target = self._keep_right_target()
+                self.lane_target = self._lane_to_keep()     # stay in this lane (unless a turn needs another)
+        elif not self._parking_lane_change() and self.lane_target == self.lane_offset and self._tick_count % 10 == 0:
+            # Only when a turn ahead cannot be made from this lane (or it is oncoming traffic's):
+            # into the nearest lane that can -- well before the intersection.
+            target = self._lane_to_keep()
             if target != self.lane_target:
                 self.lane_target = target
         if hazard_vehicle is None or not settings.OVERTAKE_STOPPED_VEHICLES:
@@ -3414,16 +3904,16 @@ class CarlaSimulation(Simulation):
             if remaining:
                 self._set_agent_plan(remaining)
             return
-        # Continue in the lane the car is in now (e.g. after manual driving); lane
-        # changes back to the route's lane are then made when safe.
+        # Continue in the lane the car is in now (e.g. after manual driving) and stay in it
+        # (unless a turn ahead needs another lane, or it is oncoming traffic's).
         waypoint = self.route.waypoints[index]
         lanes = int(round(lateral / max(1.0, waypoint.lane_width)))
         while lanes != 0 and _lanes_over(waypoint, lanes, driving_only=True) is None:
             lanes -= 1 if lanes > 0 else -1
         self.route_index = index
         self.lane_offset = lanes
-        self.lane_target = 0
         self._overtaking = None
+        self.lane_target = self._lane_to_keep()
         if lanes == 0:
             if remaining:
                 self._set_agent_plan(remaining)

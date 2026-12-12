@@ -943,3 +943,148 @@ TODO / NEXT TIME
 [ ] From before: README Python note; better "NOT CONNECTED" message.
 [ ] Fix any more bugs and errors.
 ==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-12
+Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
+Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
+Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged); 3 computers,
+       2 of them share one external drive
+Pull requests: #44 (pull over + lanes) - to merge; #45 (background
+               traffic, merged first) is included in #44
+==========================================================================
+
+SUMMARY
+-------
+Problem seen in CARLA: when I pressed Pull Over, the car drove past the
+parked cars, finished the turn, and then stopped in the middle of the
+street. While doing that it moved to another lane for no reason.
+Goal today: pull over safely at the nearest free spot, at the far right
+curb (about 1 ft away, like a real driver), even into one empty space
+between parked cars; never stand in the street; stay in its lane.
+- Pull over rewritten: it finds the nearest free curb spot it can still
+  reach safely, drives there in its lane, and steers in by itself (pulls
+  in, or backs into a single space = parallel parking).
+- Lanes: stays in the lane it is in (also through turns); changes only
+  when it has to; never in or next to an intersection.
+- 100 automated tests now, with #45's background-traffic tests (was 76).
+NOTE: tested in the fake CARLA only; still needs a check in real CARLA.
+
+
+--------------------------------------------------------------------------
+1. WORKING FROM ANOTHER COMPUTER
+--------------------------------------------------------------------------
+- "git is not recognized": install Git for Windows (git-scm.com), then
+  open a NEW terminal.
+- "detected dubious ownership": the folder belongs to another Windows
+  user (e.g. on the shared drive). Run the command git prints, e.g.
+    git config --global --add safe.directory E:/AUtonomous-TeleOperation-SIMulator
+  (with my own drive letter and folder, / slashes). Once per computer.
+- Shared drive: both computers can use the same folder. Run AUTOSIM on
+  only one at a time, and "git pull" before starting.
+- Heavy traffic test:
+    python -m autosim --scenarios scenarios/heavy_traffic_battery.csv --participant TRAFFIC --wait-time 0
+
+
+--------------------------------------------------------------------------
+2. PULL OVER - HOW IT WORKS NOW  (#44)
+--------------------------------------------------------------------------
+Before: the car steered toward the curb about 18 m ahead. If that spot was
+taken it crept on, and after an intersection it crossed it first. Result:
+late pull-overs, standing in the street.
+Now:
+- On Pull Over it looks along the route (up to 150 m, again every 0.5 s)
+  for the NEAREST place at the right-hand curb where it fits and that it
+  can still reach at its speed:
+    * not in or within ~10 m before / 6 m after an intersection,
+    * not on a bend,
+    * not taken by a parked car, obstacle or person,
+    * not past cars queued in its lane (it would never get there).
+- Until it gets there it drives normally in its lane (right blinker on),
+  moves into the curb lane only where that is allowed, and never stops in
+  the street to wait for a spot.
+- Long free stretch: it steers in (smooth S-curve) and stops about 1 ft
+  (0.2-0.3 m) from the curb, straight.
+- ONE empty space between parked cars (7.5 m or more = about 1.6 car
+  lengths): it stops beside the car in front and BACKS IN (two steering
+  arcs, like a driver), then straightens up. Before backing in it waits if
+  a car is coming up behind. Smaller spaces are skipped.
+- If the spot gets taken on the way: it goes on to the next one.
+- At the end of the route: same, at the nearest spot in the last 30 m.
+- No spot in reach: it keeps driving in its lane and looking ("No free
+  curb spot within 150 m yet; driving on in this lane and looking.").
+- Resume: it pulls back out (backs up first if the space is tight) when
+  traffic leaves a gap. No room to get out: "Too tight to pull out of
+  the parking spot: use Manual Control".
+- Console lines to look for:
+    "Free curb spot 35 m ahead: parallel parking into the space ..."
+    "Pulling in to the curb; road here (to the right): ..."  or
+    "Stopping beside the space to back into it; road here ..."
+    "Pulled over 0.27 m (0.9 ft) from the curb, 1 deg off straight ..."
+    "Cannot get into that curb spot ..." (then it tries the next one)
+- New file autosim/parking.py: the parking geometry (car outline,
+  steering paths, collision checks). No CARLA needed, so it is tested.
+
+
+--------------------------------------------------------------------------
+3. LANES  (#44)
+--------------------------------------------------------------------------
+Before: KEEP_RIGHT = True, so it always went back to the rightmost lane
+(the "random" lane changes), also right after passing.
+Now the AV stays in the lane it is in, through turns too (right lane
+stays right, left lane stays left). It changes lanes only:
+- to get around something blocking its lane (blocked in the left lane ->
+  goes right, and the other way round), and then stays in the new lane;
+- when the turn ahead cannot be made from its lane;
+- to reach the curb lane for the chosen pull-over spot.
+Never in or within 15 m of an intersection. KEEP_RIGHT = True in
+autosim/settings.py brings the old behaviour back.
+
+
+--------------------------------------------------------------------------
+4. SETTINGS (autosim/settings.py)
+--------------------------------------------------------------------------
+Changed: KEEP_RIGHT True -> False; CURB_SPOT_SEARCH_METERS 60 -> 150;
+         FOLLOW_PASS_GAP_METERS 6 -> 8 (more room to go around).
+New:     CURB_SPOT_MAX_BEND_DEG 10, PARALLEL_PARKING True,
+         PARK_MAX_WHEEL_ANGLE_DEG 35, PARKING_MAX_SECONDS 45,
+         PARKING_MAX_MOVES 8, PULL_OVER_DECEL_MPS2 2.5,
+         PULL_OVER_FOLLOW_GAP_METERS 10, ROUTE_END_SPOT_WINDOW_METERS 30.
+Removed: CURB_SPOT_CHECK_AHEAD_METERS, CURB_SPOT_ENTRY_METERS,
+         CURB_APPROACH_METERS, CURB_SPOT_GIVE_UP_METERS,
+         PULL_OVER_DISTANCE_METERS, PULL_OVER_MIN_DISTANCE_METERS.
+
+
+--------------------------------------------------------------------------
+5. TESTS AND SELF-TEST
+--------------------------------------------------------------------------
+- Fake CARLA now moves the car with real steering / throttle / reverse
+  (bicycle model), so parking is actually driven in the tests.
+- New tests: stays in its lane; stays in the new lane after going around
+  a stopped car; squeezes into a single space (7.5 to 11 m, from either
+  lane); drives into a free stretch without stopping in the street; never
+  parks at an intersection; spot taken -> next one; pulls back out of a
+  tight spot; route end stops at the curb.
+- tools/carla_selftest.py now also reports, per pull-over: parallel
+  parked or pulled in, distance to the curb (m and ft), how straight,
+  closest moving / parked car, seconds standing in the street; and the
+  number of lane changes.
+
+
+--------------------------------------------------------------------------
+TODO / NEXT TIME
+--------------------------------------------------------------------------
+[ ] Merge #44 on GitHub, then git pull on each computer.
+[ ] Restart CarlaUE4 before testing.
+[ ] Pull Over next to a row of parked cars with one gap: does it back in?
+    Copy the console lines ("Free curb spot ...", "Pulling in to the
+    curb ..." / "Stopping beside the space ...", "Pulled over X m ...",
+    any "Cannot get into ...").
+[ ] Is it really about 1 ft from the curb in the camera view?
+[ ] Turns in the right / left lane: does it stay in that lane?
+[ ] Any crash: copy the "COLLISION: ..." line (+ screenshot).
+[ ] Run python tools/carla_selftest.py and send selftest_report.txt.
+[ ] Open from before: reroute check (police_blockage); README Python
+    note; better "NOT CONNECTED" message.
+==========================================================================
