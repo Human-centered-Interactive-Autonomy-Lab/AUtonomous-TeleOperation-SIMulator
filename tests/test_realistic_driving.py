@@ -558,7 +558,8 @@ def test_pull_over_squeezes_into_the_single_free_space_between_parked_cars(fake_
     """Parked cars all along the curb with one empty space: the AV parallel parks into it
     (backing in), right at the curb -- it does not drive past the row looking for more room."""
     clock = fake_carla_module
-    row = [30, 37, 44] + [x + 56.0 for x in range(0, 120, 7)]       # one space: 46.3 .. 53.7 (7.4 m)
+    # Parked cars all along the curb (also beside and behind the AV) with one space: 46.3 .. 53.7 (7.4 m).
+    row = list(range(-40, 45, 7)) + [x + 56.0 for x in range(0, 120, 7)]
     sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row)
     run(sim, world, ego, clock, 0.5)
     sc.CarlaSimulation.pull_over(sim)
@@ -578,7 +579,7 @@ def test_pull_over_uses_any_single_space_long_enough_from_either_lane(fake_carla
     the AV is in, it backs into that space rather than driving on past the row."""
     clock = fake_carla_module
     front = 44 + 4.6 + space
-    row = [30, 37, 44] + [front + x for x in range(0, 150, 7)]
+    row = list(range(-40, 45, 7)) + [front + x for x in range(0, 150, 7)]
     sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row, lane=lane)
     run(sim, world, ego, clock, 0.5)
     sc.CarlaSimulation.pull_over(sim)
@@ -636,7 +637,7 @@ def test_pull_over_spot_taken_on_the_way_goes_on_to_the_next_one(fake_carla_modu
 
 def test_pulls_back_out_of_a_tight_spot_when_resumed(fake_carla_module):
     clock = fake_carla_module
-    row = [30, 37, 44] + [x + 56.0 for x in range(0, 120, 7)]
+    row = list(range(-40, 45, 7)) + [x + 56.0 for x in range(0, 120, 7)]      # one 7.4 m space
     sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row)
     run(sim, world, ego, clock, 0.5)
     sc.CarlaSimulation.pull_over(sim)
@@ -668,3 +669,35 @@ def test_route_end_stops_at_the_curb_near_the_end(fake_carla_module):
     assert_at_the_curb(sim, ego)
     assert sim.mode == DrivingMode.ROUTE_COMPLETE
     assert 140.0 - 20.0 - 30.0 - 5.0 < ego.loc.x < 140.0 + 40.0, ego.loc.x
+
+
+@pytest.mark.parametrize("lane, ahead", [(-2, 10.0), (-2, 20.0), (-1, 15.0), (-1, 25.0)])
+def test_pull_over_takes_a_space_just_ahead(fake_carla_module, lane, ahead):
+    """Pull Over at 20 mph with a free space between parked cars just ahead: the AV brakes
+    (while moving over to the curb lane, from the left lane) and backs into THAT space --
+    it does not drive on to the next free curb.  The AV slows like CARLA's BasicAgent
+    (gently), so it has to brake for the spot itself."""
+    clock = fake_carla_module
+    begins = 10.0 + ahead                     # Pull Over is pressed at x=10
+    row = list(range(-40, int(begins) - 2, 7)) + [begins + 8.0 + 2.3 + x for x in range(0, 200, 7)]
+    space = (max(x for x in row if x < begins) + 2.3, begins + 8.0)
+    sim, world, ego = make(clock, av_x=0.0, speed=8.9, parked=row, lane=lane)
+    sim.target_speed_mph = 20.0
+    run(sim, world, ego, clock, 10.0 / 8.9)
+    sc.CarlaSimulation.pull_over(sim)
+    closest, _ = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert space[0] < ego.loc.x - 2.3 and ego.loc.x + 2.3 < space[1], (ego.loc.x, space)
+    assert closest > 0.3, closest
+
+
+def test_pull_over_prints_what_its_curb_scan_found(fake_carla_module, capsys):
+    clock = fake_carla_module
+    row = list(range(-40, 45, 7)) + [x + 56.0 for x in range(0, 120, 7)]
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    run(sim, world, ego, clock, 0.2)
+    out = capsys.readouterr().out
+    assert "Curb scan" in out and "parked car / obstacle" in out and "FREE at" in out, out
+    assert "FREE at" in sim.last_curb_scan

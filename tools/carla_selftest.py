@@ -8,6 +8,8 @@ and measures what matters for realism:
     straight, how close it came to moving and to parked vehicles, and how long it
     stood still in the street while looking for a spot,
   * lane changes: how many, and any in or right next to intersections,
+  * turns: whether the car came out of each turn in the matching lane (right lane ->
+    right lane, left lane -> left lane),
   * background cars that disappeared (CARLA deleting them), and any that vanished or
     jumped elsewhere while the AV's cameras could see them,
   * background cars standing still for a long time, and why (a queue or a red light is
@@ -48,7 +50,7 @@ def main() -> int:
     parser.add_argument("--report", default=os.path.join(ROOT, "selftest_report.txt"))
     options = parser.parse_args()
 
-    from autosim.simulation_carla import CarlaSimulation, carla
+    from autosim.simulation_carla import CarlaSimulation, _lanes_to_left, _rightmost_lane, _yaw_change, carla
     scenarios = load_scenarios(options.battery)
     chosen = [s for s in scenarios if s.scenario_id == options.scenario] if options.scenario else scenarios[:1]
     if not chosen:
@@ -86,6 +88,9 @@ def main() -> int:
     lane_changes_near_junction = []
     lane_changes = 0
     last_lane = None
+    turns = []                       # (seconds, heading change, lane place before, after, kept?)
+    turn_from = None                 # the car's lane point just before the intersection it is crossing
+    last_road = None
     npc_ids = {car.id for car in sim._npc_cars}
     lost = 0
     standing = {}                    # npc id -> since when it stands
@@ -121,6 +126,24 @@ def main() -> int:
                     lane_changes_near_junction.append("{:.0f}s at {:.0f} m".format(now - start, front))
             last_lane = lane if sim.mode == DrivingMode.AUTONOMOUS else None
             route_m_at.append(state.route_traveled_m)
+        # Turns: the lane the car is really in (counted from the right; from the left for a
+        # left turn) before and after each intersection -- right lane -> right lane.
+        here = sim.map.get_waypoint(sim.ego.get_location())
+        if here is not None and sim.mode in (DrivingMode.AUTONOMOUS, DrivingMode.PULLING_OVER):
+            if here.is_junction:
+                if turn_from is None and last_road is not None:
+                    turn_from = last_road
+            else:
+                if turn_from is not None:
+                    change = _yaw_change(turn_from, here)
+                    if abs(change) > 30.0:
+                        count = _lanes_to_left if change < 0 else (lambda w: _rightmost_lane(w)[1])
+                        before, after = count(turn_from), count(here)
+                        turns.append((now - start, change, before, after, before == after))
+                    turn_from = None
+                last_road = here
+        else:
+            turn_from = last_road = None
 
         # Pull over now and then; measure how close it comes to other vehicles.
         if pull_started is None and now >= next_pull and sim.mode == DrivingMode.AUTONOMOUS:
@@ -224,6 +247,12 @@ def main() -> int:
         say("   {:<62} closest: moving car {:.1f} m, parked car {:.1f} m; stood in the street {:.0f} s; "
             "took {:.0f} s".format(detail, pull["closest"], pull["parked"], pull["street_stop"], pull["seconds"]))
     say("Lane changes while driving: {}".format(lane_changes))
+    say("Turns: {}, into the matching lane: {}".format(len(turns), sum(1 for t in turns if t[4])))
+    for seconds, change, before, after, kept in turns:
+        if not kept:
+            side = "left" if change < 0 else "right"
+            say("   {:.0f}s {} turn: from lane {} into lane {} (lane 1 = the {}most)".format(
+                seconds, side, before + 1, after + 1, side))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
@@ -251,6 +280,7 @@ def main() -> int:
          all(p["how"] and p["how"]["curb_gap_m"] <= 0.5 and abs(p["how"]["heading_deg"]) <= 6.0
              for p in pulls if p["result"].startswith("pulled over"))),
         ("no lane changes in / next to intersections", not lane_changes_near_junction),
+        ("turns end in the matching lane (right lane -> right lane)", all(t[4] for t in turns)),
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),
