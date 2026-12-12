@@ -95,9 +95,11 @@ presses Pull Over every 45 s, and reports collisions; for every pull-over,
 whether it parallel parked or pulled in, how far from the curb and how
 straight it ended, how close it came to moving and to parked cars, and how
 long it stood in the street; lane changes (and any in / next to
-intersections); background cars that disappeared or stood still for over a
-minute; and how many of the map's parked cars were replaced by real parked
-vehicles. It ends with PASS / FAIL lines and writes `selftest_report.txt`:
+intersections); background cars that disappeared (or vanished or jumped while
+the AV's cameras could see them), cars that stood still for over a minute and
+why (a queue or a red light is fine; no visible reason is stuck traffic); and
+how many of the map's parked cars were replaced by real parked vehicles. It
+ends with PASS / FAIL lines and writes `selftest_report.txt`:
 
 ```bash
 python tools/carla_selftest.py                                   # heavy traffic, 6 min
@@ -152,21 +154,36 @@ For even more traffic, raise the numbers in the scene's `"traffic"` line
 (Town10 has about 150 spawn points for cars).
 
 The terminal reports how much traffic was spawned ("Background traffic: 60
-of 60 cars, 40 of 40 pedestrians"). AUTOSIM keeps it moving and complete:
-a background car stuck for 20 s is asked to change lanes, and moved elsewhere
-only if it stays stuck 120 m or more from the AV (out of the cameras' sight);
-idle pedestrians walk on; a car or pedestrian that CARLA removes (e.g. it fell
-through the map) is reported and replaced out of sight. CARLA's Traffic
-Manager normally *deletes* any of its cars that stands still for 90 s;
-AUTOSIM's background cars are exempt (role "hero"). Background cars are
-ordinary cars and vans (no trucks, buses or emergency vehicles), stop before
-scenario obstacles such as cones, and give the AV its turn at intersections.
-Scenes without a `"traffic"` entry get everyday traffic
-(`DEFAULT_TRAFFIC_VEHICLES` / `DEFAULT_TRAFFIC_WALKERS`; `"traffic":
-{"vehicles": 0, "walkers": 0}` turns it off). The map's own parked cars are
-replaced by real parked vehicles, so the AV, the background traffic and the
-collision checks all see them (`REPLACE_MAP_PARKED_CARS`). Settings: `NPC_*`
-in `autosim/settings.py`.
+of 60 cars, 40 of 40 pedestrians"). Background cars are ordinary cars and vans
+(no trucks, buses or emergency vehicles) driven by CARLA's Traffic Manager:
+they obey every light and sign, keep their lane and give the AV its turn at
+intersections. AUTOSIM keeps them moving like drivers would, and complete:
+
+* A car waiting for a red light, in a queue, for cross traffic or for the AV's
+  turn is left alone -- queued cars never change lanes or get moved.
+* A car standing for 20 s for no such reason (e.g. a Traffic Manager deadlock)
+  is re-planned, then changes lanes if one is free. Only if it is still stuck
+  and out of the cameras' sight (120 m away with a building in between, or
+  250 m away) is it moved to a free spot that is out of sight too. Cars are
+  never removed or moved where the operator could see it happen.
+* Scenario obstacles (cones, barriers, debris, a parked truck): CARLA's cars
+  do not see props and never drive around anything. AUTOSIM steers them past
+  an obstacle that leaves room in their lane, changes lanes when one is free,
+  or lets them wait behind it and go around through the next lane (the
+  oncoming one too) once it is clear, one car at a time -- no gridlock behind
+  a closed lane. A cone at the curb does not stop them at all.
+* Idle pedestrians walk on; a car or pedestrian that CARLA removes (e.g. it
+  fell through the map) is reported and replaced out of sight. CARLA's
+  Traffic Manager normally *deletes* any of its cars that stands still for
+  90 s; AUTOSIM's background cars are exempt (role "hero").
+
+The terminal says when a car goes around an obstacle, is moved, or stands
+still in sight with no visible reason. Scenes without a `"traffic"` entry get
+everyday traffic (`DEFAULT_TRAFFIC_VEHICLES` / `DEFAULT_TRAFFIC_WALKERS`;
+`"traffic": {"vehicles": 0, "walkers": 0}` turns it off). The map's own parked
+cars that stand in a driving lane are removed for the scenario; those at the
+curb stay, and the AV's checks see them. Settings: `NPC_*` in
+`autosim/settings.py`.
 
 ## Writing your own experiment
 

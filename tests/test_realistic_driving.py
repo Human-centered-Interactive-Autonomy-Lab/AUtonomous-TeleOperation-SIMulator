@@ -55,6 +55,7 @@ def make(clock, av_x=0.0, speed=9.0, parked=(), npcs=(), props=(), lane=-2):
         prop = Vehicle(world, -2, x, 0.0, "static.prop.constructioncone")
         prop.loc = fake.Location(x, y)
         prop.static = True
+        prop.bounding_box = types.SimpleNamespace(extent=fake.Location(0.3, 0.3, 0.4))     # a cone's size
         world.props.append(prop)
         sim.spawned.append(prop)
         sim.scene_actor_ids.add(prop.id)

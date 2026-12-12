@@ -345,12 +345,28 @@ NPC_SPEED_BELOW_LIMIT_PERCENT: float = 20.0   # how far below the speed limit th
 NPC_LANE_CHANGES: bool = False               # their own overtaking (could cut into the AV)
 NPC_YIELD_TO_AV: bool = True                 # background cars wait at intersections when it is the AV's turn
 NPC_YIELD_MAX_SECONDS: float = 20.0          # never held longer than this
-# A background car standing still this long (not at a red light) is nudged
-# (lane change; away from the AV also briefly pushing past the car blocking
-# it); still stuck and out of the operator's view, it is moved elsewhere.
+# A background car standing still this long for no reason a driver would wait
+# for (a red light, its place in a queue, the AV's turn, cross traffic passing)
+# is helped on: the Traffic Manager re-plans it, it changes lanes if one is
+# free; still stuck and out of the cameras' sight, it is moved elsewhere.
+# Cars waiting in a queue are never moved or made to change lanes.
 NPC_STUCK_SECONDS: float = 20.0
-NPC_RELOCATE_MIN_DISTANCE_METERS: float = 120.0   # also where lost cars are replaced
+# A car is out of the cameras' sight when it is this far from the AV and a
+# building (or the ground) stands between them -- or NPC_OUT_OF_SIGHT_METERS
+# away.  Stuck cars are only moved, and lost cars only replaced, out of sight.
+NPC_RELOCATE_MIN_DISTANCE_METERS: float = 120.0
+NPC_OUT_OF_SIGHT_METERS: float = 250.0
 NPC_PEDESTRIAN_IDLE_SECONDS: float = 10.0        # then a background pedestrian walks somewhere new
+# Scene obstacles (cones, barriers, debris, a parked truck): CARLA's background
+# cars never drive around anything.  AUTOSIM steers them past an obstacle that
+# leaves room in their lane, changes lanes when one is free, or -- like a
+# driver at a double-parked truck -- waits behind it and goes around through
+# the next lane (also the oncoming one) once it is clear well past it.
+NPC_GO_AROUND_OBSTACLES: bool = True
+NPC_OBSTACLE_CLEARANCE_METERS: float = 0.5     # room kept to an obstacle when driving past it
+NPC_GO_AROUND_SPEED_KMH: float = 15.0
+NPC_GO_AROUND_WAIT_SECONDS: float = 3.0        # stopped behind it this long first (looking)
+NPC_GO_AROUND_CLEAR_METERS: float = 60.0       # the lane used must be free this far past the obstacle
 
 # Held in AV mode by a stopped vehicle or a pedestrian ahead for this long: the
 # AV stops and asks the operator for help.  Red lights and queues (the car

@@ -210,6 +210,9 @@ class CarlaSimulation(Simulation):
         self._turnaround: Optional[Dict[str, Any]] = None    # a three-point turn in progress (reroute)
         self._npc_blocked: Dict[int, Any] = {}               # background cars stopped before a scene obstacle
         self._npc_obstacle_lane_changed: Dict[int, float] = {}   # next time to ask it to change lanes
+        self._npc_obstacle_since: Dict[int, float] = {}      # ... standing behind the obstacle since
+        self._npc_bypass: Dict[int, Dict[str, Any]] = {}     # background cars driving around an obstacle
+        self._next_npc_spawn = 0.0                           # next try to replace lost background cars
         self._front_hit: Tuple[float, float, bool] = (0.0, 99.0, False)   # front sensors: (when, metres, vehicle?)
         self._offset_changes: List[Tuple[float, int]] = []   # (route_m, lanes): where the plan's lane offset changes
         self._pass_from_lane: Optional[int] = None  # passing a parked car: the lane it is in
@@ -296,6 +299,9 @@ class CarlaSimulation(Simulation):
         self._npc_cars, self._npc_walkers, self._npc_watch = [], [], {}
         self._npc_held = {}
         self._npc_blocked = {}
+        self._npc_bypass = {}
+        self._npc_obstacle_since = {}
+        self._npc_obstacle_lane_changed = {}
         self.scene_actor_ids = set()
         self.actor_names = {}
         self._yielding = False
@@ -369,6 +375,9 @@ class CarlaSimulation(Simulation):
         self._npc_cars, self._npc_walkers, self._npc_watch = [], [], {}
         self._npc_held = {}
         self._npc_blocked = {}
+        self._npc_bypass = {}
+        self._npc_obstacle_since = {}
+        self._npc_obstacle_lane_changed = {}
         self.dropoff = None
         self.pickup = None
         self.ego = None
@@ -1482,10 +1491,14 @@ class CarlaSimulation(Simulation):
         to_entry, speed = junction["entry_m"] - front, self.state.speed_mps
         inside = to_entry <= 0.0
         yielding = self.state.waiting_for in ("cross traffic", "space after intersection", "stop sign", "red light")
+        # Standing before the intersection for anything else (the car ahead, a queue, a
+        # pedestrian...): the AV is not about to go, so nobody waits for it -- holding the
+        # cross traffic then (also on its green light) only stopped traffic for nothing.
+        held_back = not inside and speed < 1.0 and self.state.waiting_for != ""
         if self.mode in (DrivingMode.AUTONOMOUS, DrivingMode.PULLING_OVER):
-            our_turn = inside or (not yielding and to_entry < max(6.0, speed * 2.5) and
+            our_turn = inside or (not yielding and not held_back and to_entry < max(6.0, speed * 2.5) and
                                   (junction["stop_m"] is None or junction["stop_done"] or junction["signalized"]))
-            if self._referee_for is junction and not yielding:
+            if self._referee_for is junction and not yielding and not held_back:
                 our_turn = True                       # once it is our turn, it stays ours until we are through
         elif self.mode == DrivingMode.MANUAL:
             our_turn = inside or (speed > 1.0 and to_entry < max(5.0, speed * 2.0))
@@ -1509,8 +1522,8 @@ class CarlaSimulation(Simulation):
                 continue
             car_speed = math.hypot(velocity.x, velocity.y)
             held = car.id in self._npc_held
-            if car.id in self._npc_held_enough:
-                continue
+            if car.id in self._npc_held_enough or car.id in self._npc_bypass:
+                continue                              # (driving around an obstacle: let it finish)
             for other in paths:
                 if other["inside"] or other["from"] == "same" or other["entry_m"] > 30.0:
                     continue                          # (far away: dealt with once it gets near)
@@ -1526,60 +1539,363 @@ class CarlaSimulation(Simulation):
         self._release_npcs(keep, now)
 
     def _keep_traffic_off_obstacles(self) -> None:
-        """CARLA's background cars only avoid vehicles, not cones, barriers or debris: one
-        heading for a scene obstacle in its lane changes lanes away from it (when the
-        Traffic Manager finds a gap) and meanwhile slows to a stop 5 m before it, like a
-        driver at a work zone.  It is let go once the obstacle is no longer ahead of it."""
+        """CARLA's background cars only see vehicles, not cones, barriers or debris -- and
+        they never drive around anything, not even a vehicle standing in their lane.  For
+        every background car with a scene obstacle on its way (along the lane it will
+        really follow, by the obstacle's real size):
+
+        * room to pass inside its lane: it moves over a little and drives past;
+        * a free lane its way: it changes lanes (only into a lane checked to be free);
+        * otherwise it slows to stop before the obstacle and, after a look, goes around it
+          through the next lane -- the oncoming one too -- once that is clear well past
+          the obstacle (one car at a time), then back into its lane, like a driver at a
+          double-parked truck.  It never waits there for good.
+
+        Obstacles beside its way (a cone at the curb) do not stop it at all."""
         if self._traffic_manager is None or not self._npc_cars:
             return
-        props = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
-        if not props:
-            return
+        now = time.monotonic()
+        for car_id in list(self._npc_bypass):
+            self._continue_npc_bypass(car_id, now)
+        obstacles = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
         blocked = {}
-        for car in self._npc_cars:
-            if car.id in self._npc_held:
-                continue                                  # the intersection referee has it
+        for car in self._npc_cars if obstacles else ():
+            if car.id in self._npc_held or car.id in self._npc_bypass:
+                continue                                  # the intersection referee / a way around has it
             try:
                 if not car.is_alive:
                     continue
-                transform = car.get_transform()
+                here = car.get_location()
+                if all(here.distance(obstacle.get_location()) > 50.0 for obstacle in obstacles):
+                    continue                              # (nothing near: no need to look closer)
             except RuntimeError:
                 continue
-            forward, right = transform.get_forward_vector(), transform.get_right_vector()
-            nearest = None
-            for prop in props:
-                offset = prop.get_location() - transform.location
-                along = offset.x * forward.x + offset.y * forward.y
-                side = offset.x * right.x + offset.y * right.y
-                if 0.0 < along < 35.0 and abs(side) < 2.0 and (nearest is None or along < nearest[0]):
-                    nearest = (along, side)
-            if nearest is None:
+            hit = self._npc_obstacle_ahead(car, self._npc_path(car, 45.0), obstacles)
+            if hit is None or hit["near"] > 40.0:
                 continue
-            along, side = nearest
             blocked[car.id] = car
-            now = time.monotonic()
-            if now >= self._npc_obstacle_lane_changed.get(car.id, 0.0):
-                # Away from the obstacle (on its right: go left), only into a free lane; CARLA may
-                # drop the request (markings, recent change), so ask again every 2 s.
-                self._npc_change_lane_safely(car, to_right=side < 0)
-                self._npc_obstacle_lane_changed[car.id] = now + 2.0
-            room = along - car.bounding_box.extent.x - 5.0
-            kmh = 3.6 * math.sqrt(2.0 * 2.5 * max(0.0, room))
-            try:
-                limit = car.get_speed_limit() * (1.0 - settings.NPC_SPEED_BELOW_LIMIT_PERCENT / 100.0)
-                self._traffic_manager.set_desired_speed(car, min(limit, kmh) if kmh > 4.0 else 0.0)
-            except (AttributeError, RuntimeError, TypeError):
-                pass
+            self._approach_obstacle(car, hit, now)
         for car_id, car in list(self._npc_blocked.items()):
-            if car_id not in blocked and car_id not in self._npc_held:
-                try:
-                    if car.is_alive:
-                        self._traffic_manager.vehicle_percentage_speed_difference(
-                            car, settings.NPC_SPEED_BELOW_LIMIT_PERCENT)
-                except (AttributeError, RuntimeError):
-                    pass
+            if car_id not in blocked and car_id not in self._npc_held and car_id not in self._npc_bypass:
+                self._npc_normal_speed(car)
         self._npc_blocked = blocked
         self._npc_obstacle_lane_changed = {i: v for i, v in self._npc_obstacle_lane_changed.items() if i in blocked}
+        self._npc_obstacle_since = {i: v for i, v in self._npc_obstacle_since.items() if i in blocked}
+
+    def _approach_obstacle(self, car, hit: Dict[str, Any], now: float) -> None:
+        """One background car with a scene obstacle on its way (see _keep_traffic_off_obstacles)."""
+        half = car.bounding_box.extent
+        lane_width = hit["lane_width"]
+        room = max(0.0, lane_width / 2.0 - half.y)       # how far it can move over and stay in its lane
+        margin = settings.NPC_OBSTACLE_CLEARANCE_METERS
+        left = hit["left"] - half.y - margin              # lane offset (negative: left) passing it on its left
+        right = hit["right"] + half.y + margin            # ... on its right
+        go_around = settings.NPC_GO_AROUND_OBSTACLES
+        # 1. Room inside its own lane: move over a little and drive past.
+        if go_around and min(-left, right) <= room:
+            if hit["near"] >= 25.0 or self._start_npc_bypass(car, hit, left if -left <= right else right, now,
+                                                             around=False):
+                return
+        # 2. A free lane its way: change lanes -- away from the obstacle first, never into
+        #    a lane the obstacle (or the ones next to it) takes up too.
+        if now >= self._npc_obstacle_lane_changed.get(car.id, 0.0):
+            centre = (hit["left"] + hit["right"]) / 2.0
+            for to_right in ((centre < 0.0), (centre >= 0.0)):
+                lane = lane_width if to_right else -lane_width
+                if hit["left"] < lane + half.y + margin and hit["right"] > lane - half.y - margin:
+                    continue                              # that lane is blocked there too
+                if self._npc_change_lane_safely(car, to_right=to_right):
+                    break
+            self._npc_obstacle_lane_changed[car.id] = now + 2.0      # (CARLA may drop it: ask again)
+        # 3. Meanwhile slow to a stop well before it (room to steer around it later).
+        stop_room = hit["near"] - 8.0
+        kmh = 3.6 * math.sqrt(2.0 * 2.5 * max(0.0, stop_room))
+        try:
+            limit = car.get_speed_limit() * (1.0 - settings.NPC_SPEED_BELOW_LIMIT_PERCENT / 100.0)
+            self._traffic_manager.set_desired_speed(car, min(limit, kmh) if kmh > 4.0 else 0.0)
+            velocity = car.get_velocity()
+        except (AttributeError, RuntimeError, TypeError):
+            return
+        # 4. Standing right behind it: after a look, go around it through the next lane.
+        if math.hypot(velocity.x, velocity.y) > 0.5 or hit["near"] > 12.0:
+            self._npc_obstacle_since.pop(car.id, None)
+            return
+        since = self._npc_obstacle_since.setdefault(car.id, now)
+        if go_around and now - since >= settings.NPC_GO_AROUND_WAIT_SECONDS and -left <= lane_width + room \
+                and self._npc_can_go_around(car, hit, left):
+            self._start_npc_bypass(car, hit, left, now, around=True)
+
+    def _npc_path(self, car, length: float, behind: float = 0.0) -> List[Any]:
+        """The waypoints of a background car's lane ahead of it, up to ``length`` metres or
+        to the next fork (which way it takes there is not known until it is through);
+        ``behind``: starting that far back (if the lane behind it is unambiguous).
+        (Not the Traffic Manager's own plan: get_all_actions reads it from another thread
+        without a lock, and only gives the points where its manoeuvre changes.)"""
+        try:
+            points = [self.map.get_waypoint(car.get_location())]
+            if points[0] is None:
+                return []
+            total = 0.0
+            while behind > 0.0 and -total < behind:       # back along its own lane, while unambiguous
+                before = points[0].previous(2.0)
+                if len(before) != 1:
+                    break
+                points.insert(0, before[0])
+                total -= 2.0
+            while total < length and len(points) < 400:
+                following = points[-1].next(2.0)
+                if len(following) != 1:
+                    break                                 # a fork: which way it goes is not known yet
+                total += 2.0
+                points.append(following[0])
+        except RuntimeError:
+            return []
+        return points
+
+    def _npc_obstacle_ahead(self, car, path: List[Any], obstacles: List[Any]) -> Optional[Dict[str, Any]]:
+        """The scene obstacle in a background car's way along ``path`` (with any others right
+        next to it: a row of cones, barriers and a sign), or None.  Distances are from the
+        car's front ("near"/"far" edge), sides in metres right of its lane's centre."""
+        if len(path) < 2:
+            return None
+        route = _Route(path)
+        try:
+            here = car.get_location()
+            half = car.bounding_box.extent
+        except RuntimeError:
+            return None
+        car_m = route.project(here.x, here.y)[0]
+        front = car_m + half.x
+        margin = settings.NPC_OBSTACLE_CLEARANCE_METERS
+        pieces, in_way = [], []
+        for actor in obstacles:
+            try:
+                location = actor.get_location()
+                yaw = actor.get_transform().rotation.yaw
+            except RuntimeError:
+                continue
+            along, lateral, index = route.project(location.x, location.y)
+            if along <= route.cumulative[0] + 0.01 or along >= route.end_distance - 0.01:
+                continue                                  # not beside its way (before or past it)
+            along_half = _across(actor, yaw - path[index].transform.rotation.yaw + 90.0)
+            across_half = _across(actor, yaw - path[index].transform.rotation.yaw)
+            if along + along_half < front - 0.5 or abs(lateral) > 2.5 * path[index].lane_width:
+                continue                                  # behind its front already / far off the road
+            piece = (along - along_half - front, along + along_half - front,
+                     lateral - across_half, lateral + across_half, actor)
+            pieces.append(piece)
+            if abs(lateral) - across_half < half.y + margin:
+                in_way.append(piece)
+        if not in_way:
+            return None
+        in_way.sort(key=lambda piece: piece[0])
+        near, far, left, right, first = in_way[0]
+        members = [first]
+        grew = True
+        while grew:                                       # everything right next to it belongs to it
+            grew = False
+            for piece in pieces:
+                if piece[4] not in members and piece[0] <= far + 15.0 and piece[1] >= near - 3.0:
+                    near, far = min(near, piece[0]), max(far, piece[1])
+                    left, right = min(left, piece[2]), max(right, piece[3])
+                    members.append(piece[4])
+                    grew = True
+        index = route.index_at(front + max(0.0, near))
+        return {"near": near, "far": far, "left": left, "right": right, "actors": members,
+                "lane_width": path[index].lane_width, "path": path}
+
+    def _npc_can_go_around(self, car, hit: Dict[str, Any], offset: float) -> bool:
+        """May this background car (stopped behind the obstacle) go around it through the
+        lane on its left now?  Only first in line, not at an intersection, with a driving
+        lane there all along, and that lane clear (both directions) well past the obstacle;
+        one car at a time per obstacle."""
+        members = {actor.id for actor in hit["actors"]}
+        if any(state["around"] and members & {actor.id for actor in state["actors"]}
+               for state in self._npc_bypass.values()):
+            return False                                  # someone is going around it already
+        reach = hit["far"] + settings.NPC_GO_AROUND_CLEAR_METERS
+        path = self._npc_path(car, reach + 15.0, behind=25.0)
+        if len(path) < 2:
+            return False
+        route = _Route(path)
+        try:
+            here, half = car.get_location(), car.bounding_box.extent
+        except RuntimeError:
+            return False
+        car_m = route.project(here.x, here.y)[0]
+        front = car_m + half.x
+        back_in = front + hit["far"] + 2.0 * half.x + 12.0          # back in its lane by here
+        if route.end_distance < back_in:
+            return False                                  # an intersection before it is back in its lane
+        for waypoint, metres in zip(path, route.cumulative):
+            if metres > back_in:
+                break
+            if metres >= car_m - 2.0 and (waypoint.is_junction or _lanes_over(waypoint, -1, driving_only=True) is None):
+                return False                              # at an intersection, or no lane to use
+        lane_width = hit["lane_width"]
+        band = (offset - half.y - 1.2, -lane_width / 2.0 + 0.3)     # the part of the road it will use
+        others = [v for v in self.world.get_actors().filter("vehicle.*") if v.id != car.id] + list(self._parked_cars) \
+            + [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
+        for other in others:
+            if other.id in members:
+                continue
+            try:
+                location = other.get_location()
+                yaw = other.get_transform().rotation.yaw
+            except RuntimeError:
+                continue
+            along, lateral, index = route.project(location.x, location.y)
+            width = _across(other, yaw - path[index].transform.rotation.yaw)
+            if along >= route.end_distance - 0.01:
+                if location.distance(path[-1].transform.location) < 30.0:
+                    return False                          # coming up just past the stretch we can see
+                continue
+            if along <= route.cumulative[0] + 0.01:
+                continue                                  # well behind it
+            if car_m - 20.0 < along < front + reach and band[0] - width < lateral < band[1] + width:
+                return False
+            if front < along < front + hit["near"] and abs(lateral) < lane_width / 2.0:
+                return False                              # not first in line: just follow
+        for walker in self.world.get_actors().filter("walker.*"):
+            try:
+                location = walker.get_location()
+            except RuntimeError:
+                continue
+            along, lateral, _ = route.project(location.x, location.y)
+            if car_m < along < front + hit["far"] + 10.0 and band[0] - 1.0 < lateral < band[1] + 1.0:
+                return False
+        return True
+
+    def _start_npc_bypass(self, car, hit: Dict[str, Any], offset: float, now: float, around: bool) -> bool:
+        """Steer a background car past the obstacle with a sideways offset in its lane (the
+        Traffic Manager keeps following its lane and the cars ahead in it).  False: not
+        possible here (an intersection before it is past, or a CARLA older than 0.9.14,
+        whose Traffic Manager has no lane offset: it would drive straight on)."""
+        if not hasattr(self._traffic_manager, "vehicle_lane_offset"):
+            return False
+        try:
+            half = car.bounding_box.extent
+            here = car.get_location()
+        except RuntimeError:
+            return False
+        path = self._npc_path(car, hit["far"] + 2.0 * half.x + 30.0)
+        if len(path) < 2:
+            return False
+        route = _Route(path)
+        car_m = route.project(here.x, here.y)[0]
+        front = car_m + half.x
+        until = front + hit["far"] + half.x + 3.0            # its centre this far: back to its lane
+        if route.end_distance < until + 8.0:
+            return False                                  # (an intersection comes first)
+        vehicles = [a for a in hit["actors"] if a.type_id.startswith("vehicle.")]
+        for vehicle in vehicles:                          # it brakes for anything in its lane -- not for
+            try:                                          # the one it is driving around
+                self._traffic_manager.collision_detection(car, vehicle, False)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+        self._npc_bypass[car.id] = {"car": car, "route": route, "offset": offset, "around": around,
+                                    "start": front, "near": front + max(0.0, hit["near"]), "until": until,
+                                    "actors": hit["actors"], "vehicles": vehicles, "since": now,
+                                    "applied": None, "half": half}
+        self._npc_obstacle_since.pop(car.id, None)
+        if around:
+            print("[carla] A background car goes around a scene obstacle ({}) through the next lane.".format(
+                _describe(hit["actors"][0])))
+        self._continue_npc_bypass(car.id, now)
+        return True
+
+    def _continue_npc_bypass(self, car_id: int, now: float) -> None:
+        """Move over gradually before the obstacle, keep the offset past it, then back to the
+        lane's centre.  Going around through the next lane it drives slowly and stops for
+        anything that comes into that lane (the Traffic Manager does not look there)."""
+        state = self._npc_bypass[car_id]
+        car, route, half = state["car"], state["route"], state["half"]
+        try:
+            if not car.is_alive:
+                del self._npc_bypass[car_id]
+                return
+            here = car.get_location()
+        except RuntimeError:
+            del self._npc_bypass[car_id]
+            return
+        centre = route.project(here.x, here.y)[0]
+        front = centre + half.x
+        if centre >= state["until"]:
+            share = 1.0 - (centre - state["until"]) / 8.0                       # back over 8 m
+        elif state["around"]:
+            share = 1.0          # from a standstill: steers over at once (the Traffic Manager aims 3 m ahead)
+        else:
+            ramp = max(3.0, state["near"] - 1.0 - state["start"])
+            share = max(0.25, min(1.0, (front - state["start"]) / ramp))       # fully over at the obstacle
+        committed = front > state["near"] - 0.5           # alongside the obstacle: no way back now
+        if share <= 0.0 or centre >= route.end_distance - 1.0 or (now - state["since"] > 60.0 and not committed):
+            self._end_npc_bypass(car_id)
+            return
+        offset = state["offset"] * share
+        manager = self._traffic_manager
+        try:
+            if state["applied"] is None or abs(offset - state["applied"]) > 0.05:
+                manager.vehicle_lane_offset(car, offset)
+                state["applied"] = offset
+            if state["around"]:
+                velocity = car.get_velocity()
+                speed = math.hypot(velocity.x, velocity.y)
+                # Something coming into that lane: still behind the obstacle, it gets back into
+                # its lane and waits for the next clear moment; alongside it, it drives on out
+                # of the other's way (stopping only right in front of it), like a driver.
+                reach = front + (3.0 if committed else 6.0 + speed * speed / 8.0)
+                taken = self._bypass_lane_taken(car, state, front, reach)
+                if taken and not committed:
+                    self._end_npc_bypass(car_id)
+                    self._npc_obstacle_since[car_id] = now
+                    return
+                kmh = 0.0 if taken else (settings.NPC_GO_AROUND_SPEED_KMH if committed else 8.0)
+                manager.set_desired_speed(car, kmh)
+            else:
+                limit = car.get_speed_limit() * (1.0 - settings.NPC_SPEED_BELOW_LIMIT_PERCENT / 100.0)
+                manager.set_desired_speed(car, min(limit, 2.0 * settings.NPC_GO_AROUND_SPEED_KMH))
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+
+    def _bypass_lane_taken(self, car, state: Dict[str, Any], front: float, reach: float) -> bool:
+        """Is anything (a vehicle, a pedestrian) in the part of the next lane this car is
+        about to drive through, between its front and ``reach``?"""
+        route, half = state["route"], state["half"]
+        lo, hi = min(state["offset"], 0.0) - half.y - 0.8, max(state["offset"], 0.0) + half.y + 0.8
+        skip = {car.id} | {actor.id for actor in state["actors"]}
+        actors = self.world.get_actors()
+        for other in list(actors.filter("vehicle.*")) + list(actors.filter("walker.*")):
+            if other.id in skip:
+                continue
+            try:
+                location = other.get_location()
+            except RuntimeError:
+                continue
+            along, lateral, _ = route.project(location.x, location.y)
+            if front - 1.0 < along < reach and lo < lateral < hi and abs(lateral) > 1.0:
+                return True                               # (straight ahead in its lane: the TM brakes itself)
+        return False
+
+    def _end_npc_bypass(self, car_id: int) -> None:
+        state = self._npc_bypass.pop(car_id, None)
+        if state is None:
+            return
+        car = state["car"]
+        try:
+            self._traffic_manager.vehicle_lane_offset(car, 0.0)
+            for vehicle in state["vehicles"]:
+                self._traffic_manager.collision_detection(car, vehicle, True)
+        except (AttributeError, RuntimeError, TypeError):
+            pass
+        self._npc_normal_speed(car)
+
+    def _npc_normal_speed(self, car) -> None:
+        """Back to its everyday speed (NPC_SPEED_BELOW_LIMIT_PERCENT below the limit)."""
+        try:
+            if car.is_alive:
+                self._traffic_manager.vehicle_percentage_speed_difference(car, settings.NPC_SPEED_BELOW_LIMIT_PERCENT)
+        except (AttributeError, RuntimeError):
+            pass
 
     def _npc_change_lane_safely(self, car, to_right: bool) -> bool:
         """Ask the Traffic Manager to move a background car one lane over -- but only if
@@ -4015,9 +4331,18 @@ class CarlaSimulation(Simulation):
             chosen.append(blueprint)
         return chosen or [b for b in library.filter("vehicle.*")]
 
-    def _spawn_npc_car(self, away_from_ego: float) -> bool:
+    def _spawn_npc_car(self, away_from_ego: float, hidden: bool = False) -> bool:
+        """One more background car at a free spawn point (``hidden``: only out of the cameras'
+        sight, for cars added while the operator is watching)."""
         blueprints = self._npc_car_blueprints()
-        for point in self._npc_spawn_points(away_from_ego)[:10]:     # keep trying until one is free
+        looked = 0
+        for point in self._npc_spawn_points(away_from_ego)[:30]:     # keep trying until one is free
+            if hidden:
+                looked += 1
+                if looked > 12:
+                    return False
+                if not self._out_of_sight(point.location):
+                    continue
             blueprint = random.choice(blueprints)
             if blueprint.has_attribute("role_name"):
                 # CARLA's Traffic Manager DELETES any of its cars that stands still for 90 s
@@ -4081,62 +4406,61 @@ class CarlaSimulation(Simulation):
         return False
 
     def _manage_traffic(self) -> None:
-        """Once a second: keep the background traffic moving and complete.
+        """Once a second: keep the background traffic moving and complete -- the way
+        drivers would, and without cars vanishing or appearing in the operator's view.
 
-        * A car standing still for NPC_STUCK_SECONDS (not at a red light) is
-          nudged: a lane change, and -- out of the AV's way -- briefly pushing
-          past the car that blocks it (gridlock).  Still stuck after two nudges
-          and out of the operator's view: it is moved to a free spawn point.
+        * A car standing still is left alone while it waits for something a driver waits
+          for: a red light, its place in a queue (behind a car that waits itself), the AV's
+          turn, cross traffic passing at an intersection, a scene obstacle it is getting
+          around.  Queued cars are never moved and never made to change lanes.
+        * Standing still NPC_STUCK_SECONDS for no such reason (the Traffic Manager's own
+          deadlocks, cars waiting for each other), or behind the stopped AV or a parked
+          vehicle, it is helped on: the Traffic Manager plans it afresh, then a lane change
+          if a lane is free.  Still stuck, it is moved to a free spot -- only if both are
+          out of the cameras' sight (NPC_RELOCATE_MIN_DISTANCE_METERS with a building in
+          between, or NPC_OUT_OF_SIGHT_METERS away).
         * A pedestrian standing idle gets a new destination.
-        * A car or pedestrian that CARLA removed (fell through the map, ...) is
-          reported and replaced out of view, so the traffic stays as set."""
+        * A car or pedestrian that CARLA removed (fell through the map, ...) is reported
+          and replaced out of sight, so the traffic stays as set."""
         now = time.monotonic()
         if self._traffic_manager is None or now < self._next_traffic_check:
             return
         self._next_traffic_check = now + 1.0
-        manager, ego = self._traffic_manager, self.ego.get_location()
         alive = []
         for car in self._npc_cars:
             if not car.is_alive:
-                print("[carla] A background car was removed by CARLA (fell through the map or was destroyed); "
-                      "replacing it out of view.")
+                print("[carla] A background car was removed by CARLA (fell through the map, or the Traffic "
+                      "Manager deleted it at the end of a lane); replacing it out of sight.")
                 if car in self.spawned:
                     self.spawned.remove(car)
+                self._npc_bypass.pop(car.id, None)
                 continue
             alive.append(car)
-            watch = self._npc_watch.setdefault(car.id, {"spot": car.get_location(), "since": now, "tries": 0,
-                                                        "nudged_until": None})
-            here = car.get_location()
-            if watch["nudged_until"] is not None and now >= watch["nudged_until"]:
-                manager.ignore_vehicles_percentage(car, 0)
-                watch["nudged_until"] = None
-            if here.distance(watch["spot"]) > 1.0 or car.id in self._npc_held:
-                watch.update(spot=here, since=now, tries=0)    # (a car waiting for the AV is not stuck)
+            try:
+                here = car.get_location()
+            except RuntimeError:
                 continue
+            watch = self._npc_watch.setdefault(car.id, {"spot": here, "since": now, "tries": 0})
+            if here.distance(watch["spot"]) > 1.0 or car.id in self._npc_held or car.id in self._npc_bypass:
+                watch.update(spot=here, since=now, tries=0)    # moving, or waiting for the AV / going around
+        self._npc_cars = alive
+        reasons: Dict[int, str] = {}
+        for car in alive:
+            watch = self._npc_watch[car.id]
             if now - watch["since"] < settings.NPC_STUCK_SECONDS:
                 continue
+            reason = self._npc_wait_reason(car, reasons)
+            if reason in ("red light", "queue", "the AV's turn", "cross traffic"):
+                watch.update(since=now, tries=0)             # just waiting, like any driver
+                continue
             watch["since"] = now
-            try:
-                if car.is_at_traffic_light() and car.get_traffic_light_state() != carla.TrafficLightState.Green:
-                    continue                                   # just waiting for its light
-            except (AttributeError, RuntimeError):
-                pass
-            distance = here.distance(ego)
-            if watch["tries"] < 2:
-                watch["tries"] += 1
-                # Around whatever holds it -- only into a lane that is free (left first, then right).
-                if not self._npc_change_lane_safely(car, to_right=False):
-                    self._npc_change_lane_safely(car, to_right=True)
-                continue                       # (never "pushes through": that made cars crash into each other)
-            if distance > settings.NPC_RELOCATE_MIN_DISTANCE_METERS:     # out of the cameras' sight only
-                points = self._npc_spawn_points(settings.NPC_RELOCATE_MIN_DISTANCE_METERS)
-                if points:
-                    car.set_transform(points[0])
-                    watch.update(spot=points[0].location, since=now, tries=0)
-                    print("[carla] A background car stuck out of view was moved to a free spot.")
-        self._npc_cars = alive
-        for _ in range(self._wanted_cars - len(self._npc_cars)):
-            self._spawn_npc_car(away_from_ego=settings.NPC_RELOCATE_MIN_DISTANCE_METERS)
+            watch["tries"] += 1
+            self._help_stuck_npc(car, reason, watch["tries"])
+        if len(self._npc_cars) < self._wanted_cars and now >= self._next_npc_spawn:
+            self._next_npc_spawn = now + 5.0
+            for _ in range(self._wanted_cars - len(self._npc_cars)):
+                if not self._spawn_npc_car(away_from_ego=settings.NPC_RELOCATE_MIN_DISTANCE_METERS, hidden=True):
+                    break                                    # no free spot out of sight now: try again later
 
         walkers = []
         for walker, controller in self._npc_walkers:
@@ -4161,6 +4485,186 @@ class CarlaSimulation(Simulation):
         self._npc_walkers = walkers
         for _ in range(self._wanted_walkers - len(self._npc_walkers)):
             self._spawn_npc_walker()
+
+    def _npc_wait_reason(self, car, known: Optional[Dict[int, str]] = None, chain: frozenset = frozenset()) -> str:
+        """Why a background car is standing still: "red light", "the AV's turn",
+        "cross traffic" (passing in the intersection it waits at), "queue" (behind a car
+        that is moving or waiting itself), "AV" (behind the AV), "obstacle" (a scene
+        obstacle or a parked vehicle), "deadlock" (cars waiting for each other in a
+        circle) or "" (no reason to be seen)."""
+        known = {} if known is None else known
+        if car.id in known:
+            return known[car.id]
+        reason = ""
+        if car.id in self._npc_held:
+            reason = "the AV's turn"
+        elif car.id in self._npc_blocked or car.id in self._npc_bypass:
+            reason = "obstacle"
+        else:
+            try:
+                if car.is_at_traffic_light() and car.get_traffic_light_state() != carla.TrafficLightState.Green:
+                    reason = "red light"
+            except (AttributeError, RuntimeError):
+                pass
+        if not reason:
+            ahead = self._npc_vehicle_ahead(car)
+            npc_ids = {other.id for other in self._npc_cars}
+            if ahead is None:
+                reason = "cross traffic" if self._cross_traffic_passing(car) else ""
+            elif ahead.id == self.ego.id:
+                reason = "AV"
+            elif ahead.id not in npc_ids:
+                reason = "obstacle"
+            elif ahead.id in chain or ahead.id == car.id:
+                reason = "deadlock"
+            else:
+                try:
+                    velocity = ahead.get_velocity()
+                    moving = math.hypot(velocity.x, velocity.y) > 0.5
+                except RuntimeError:
+                    moving = False
+                head = "" if moving else self._npc_wait_reason(ahead, known, chain | {car.id})
+                reason = "deadlock" if head == "deadlock" else "queue"
+        known[car.id] = reason
+        return reason
+
+    def _npc_vehicle_ahead(self, car, reach: float = 12.0) -> Optional[Any]:
+        """The nearest vehicle, scene obstacle or parked car on a background car's way
+        within ``reach`` metres of its front, or None."""
+        path = self._npc_path(car, reach + 10.0)
+        if len(path) < 2:
+            return None
+        route = _Route(path)
+        try:
+            here, half = car.get_location(), car.bounding_box.extent
+        except RuntimeError:
+            return None
+        front = route.project(here.x, here.y)[0] + half.x
+        props = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
+        best = None
+        for other in list(self.world.get_actors().filter("vehicle.*")) + props + list(self._parked_cars):
+            if other.id == car.id:
+                continue
+            try:
+                location = other.get_location()
+            except RuntimeError:
+                continue
+            if location.distance(here) > reach + 15.0:
+                continue
+            along, lateral, index = route.project(location.x, location.y)
+            try:
+                turn = other.get_transform().rotation.yaw - path[index].transform.rotation.yaw
+            except RuntimeError:
+                continue
+            gap = along - front - _across(other, turn + 90.0)
+            if along >= route.end_distance - 0.01 or not -1.0 < gap < reach or \
+                    abs(lateral) > half.y + _across(other, turn) + 0.3:
+                continue
+            if best is None or gap < best[0]:
+                best = (gap, other)
+        return None if best is None else best[1]
+
+    def _cross_traffic_passing(self, car) -> bool:
+        """Is the car at (or in) an intersection that other traffic is moving through right now?"""
+        try:
+            waypoint = self.map.get_waypoint(car.get_location())
+            junction = waypoint.get_junction() if waypoint.is_junction else None
+            for metres in (3.0, 6.0, 10.0):
+                if junction is not None:
+                    break
+                junction = next((w.get_junction() for w in waypoint.next(metres) if w.is_junction), None)
+        except (AttributeError, RuntimeError):
+            return False
+        if junction is None:
+            return False
+        box = junction.bounding_box
+        for other in self.world.get_actors().filter("vehicle.*"):
+            if other.id == car.id:
+                continue
+            try:
+                location, velocity = other.get_location(), other.get_velocity()
+            except RuntimeError:
+                continue
+            if math.hypot(velocity.x, velocity.y) > 1.0 and abs(location.x - box.location.x) < box.extent.x + 2.0 \
+                    and abs(location.y - box.location.y) < box.extent.y + 2.0:
+                return True
+        return False
+
+    def _help_stuck_npc(self, car, reason: str, tries: int) -> None:
+        """A background car stuck for ``tries`` x NPC_STUCK_SECONDS (see _manage_traffic)."""
+        try:
+            here = car.get_location()
+            in_junction = self.map.get_waypoint(here).is_junction
+        except (AttributeError, RuntimeError):
+            return
+        why = {"": "no visible reason", "deadlock": "cars waiting for each other", "AV": "behind the stopped AV",
+               "obstacle": "behind an obstacle"}.get(reason, reason)
+        if tries == 1 and reason in ("", "deadlock") and not in_junction:
+            self._npc_replan(car)                          # the Traffic Manager's own state may be stuck
+            return
+        if tries <= 2:
+            if reason != "obstacle" or car.id not in self._npc_blocked:   # (scene obstacles: handled there)
+                if not self._npc_change_lane_safely(car, to_right=False):
+                    self._npc_change_lane_safely(car, to_right=True)
+            return
+        if not self._out_of_sight(here):
+            if tries == 3:
+                print("[carla] A background car has stood still for {:.0f} s ({}) in sight of the AV; "
+                      "leaving it there (it is never removed in view).".format(
+                          tries * settings.NPC_STUCK_SECONDS, why))
+            return
+        for point in self._npc_spawn_points(settings.NPC_RELOCATE_MIN_DISTANCE_METERS)[:20]:
+            if self._out_of_sight(point.location):
+                self._end_npc_bypass(car.id)               # (no lane offset left over)
+                car.set_transform(point)
+                self._npc_replan(car)
+                self._npc_watch[car.id] = {"spot": point.location, "since": time.monotonic(), "tries": 0}
+                print("[carla] A background car stuck for {:.0f} s ({}) out of the cameras' sight was moved to "
+                      "a free spot, also out of sight.".format(tries * settings.NPC_STUCK_SECONDS, why))
+                return
+
+    def _npc_replan(self, car) -> None:
+        """Hand a background car to the Traffic Manager afresh: it forgets its place in
+        an intersection's queue and its collision locks, and plans its way anew (its
+        settings stay)."""
+        try:
+            port = self._traffic_manager.get_port()
+            car.set_autopilot(False, port)
+            car.set_autopilot(True, port)
+        except (AttributeError, RuntimeError):
+            pass
+
+    def _out_of_sight(self, location) -> bool:
+        """Could none of the AV's cameras show something at ``location``?  True when it is
+        NPC_OUT_OF_SIGHT_METERS away, or NPC_RELOCATE_MIN_DISTANCE_METERS away with a
+        building (or the ground: a hill) in the line of sight."""
+        try:
+            eye = self.ego.get_location()
+        except (AttributeError, RuntimeError):
+            return False
+        distance = location.distance(eye)
+        if distance >= settings.NPC_OUT_OF_SIGHT_METERS:
+            return True
+        if distance < settings.NPC_RELOCATE_MIN_DISTANCE_METERS:
+            return False
+        start = carla.Location(eye.x, eye.y, eye.z + 1.6)
+        end = carla.Location(location.x, location.y, location.z + 1.2)
+        try:
+            hits = self.world.cast_ray(start, end)
+        except (AttributeError, RuntimeError, TypeError):
+            return True                       # (no ray casts in this CARLA: distance alone, as before)
+        labels = getattr(carla, "CityObjectLabel", None)
+        solid = {getattr(labels, name) for name in ("Buildings", "Walls", "Bridge", "Terrain", "Ground", "Roads",
+                                                     "Sidewalks", "GuardRail", "RailTrack", "Static")
+                 if labels is not None and hasattr(labels, name)}
+        for hit in hits or []:
+            try:
+                spot, label = hit.location, hit.label
+            except AttributeError:
+                continue
+            if label in solid and spot.distance(start) > 3.0 and spot.distance(end) > 4.0:
+                return True
+        return False
 
     def _attach_sensors(self, cameras: Sequence[CameraRequest]) -> None:
         library = self.world.get_blueprint_library()
@@ -4415,6 +4919,33 @@ def _blueprint_attribute(blueprint, name: str) -> str:
         except (RuntimeError, AttributeError, TypeError, ValueError):
             continue
     return ""
+
+
+def _obstacle_extent(actor) -> Tuple[float, float]:
+    """Half length and half width (metres) of a scene obstacle, from its outline; a prop
+    whose outline CARLA does not report gets a size by its kind."""
+    try:
+        extent = actor.bounding_box.extent
+        length, width = float(extent.x), float(extent.y)
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        length = width = 0.0
+    if length >= 0.05 and width >= 0.05:
+        return length, width
+    kind = getattr(actor, "type_id", "")
+    if "cone" in kind:
+        return 0.3, 0.3
+    if "barrier" in kind:
+        return 0.3, 1.0
+    if kind.startswith("vehicle."):
+        return 2.4, 1.0
+    return 0.8, 0.8
+
+
+def _across(actor, turn_degrees: float) -> float:
+    """Half the width an obstacle takes up across a lane, turned ``turn_degrees`` from it."""
+    length, width = _obstacle_extent(actor)
+    turn = math.radians(turn_degrees)
+    return abs(math.sin(turn)) * length + abs(math.cos(turn)) * width
 
 
 def _following_speed(gap: float, lead_speed: float, speed: float, min_gap: Optional[float] = None) -> float:

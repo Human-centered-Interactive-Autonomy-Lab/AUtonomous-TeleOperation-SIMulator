@@ -951,7 +951,8 @@ Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
 Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
 Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged); 3 computers,
        2 of them share one external drive
-Pull requests: #44 (pull over + lanes) - to merge
+Pull requests: #44 (pull over + lanes) - to merge; #45 (background
+               traffic, merged first) is included in #44
 ==========================================================================
 
 SUMMARY
@@ -967,7 +968,7 @@ between parked cars; never stand in the street; stay in its lane.
   in, or backs into a single space = parallel parking).
 - Lanes: stays in the lane it is in (also through turns); changes only
   when it has to; never in or next to an intersection.
-- 91 automated tests now (was 76).
+- 100 automated tests now, with #45's background-traffic tests (was 76).
 NOTE: tested in the fake CARLA only; still needs a check in real CARLA.
 
 
