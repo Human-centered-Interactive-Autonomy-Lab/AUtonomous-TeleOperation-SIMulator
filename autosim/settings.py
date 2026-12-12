@@ -295,6 +295,9 @@ YIELD_MAX_WAIT_SECONDS: float = 15.0       # then stop and ask the operator (Res
 # safe: the gap in the other lane is free and the car is not in, or within
 # this distance of, an intersection (it keeps its lane through intersections).
 LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS: float = 15.0
+# ... and not until the car is this far out of one (it settles in the lane it
+# turned into first), unless the turn just ahead needs another lane right away.
+LANE_CHANGE_CLEAR_AFTER_INTERSECTION_METERS: float = 10.0
 LANE_CHANGE_GAP_AHEAD_METERS: float = 8.0      # plus 1 m per m/s of our speed
 LANE_CHANGE_GAP_BEHIND_METERS: float = 10.0    # at least; more for faster cars closing in
 LANE_CHANGE_TIME_GAP_SECONDS: float = 3.0      # time a car behind needs to catch up
@@ -323,14 +326,16 @@ FOLLOW_COMFORT_DECEL_MPS2: float = 2.0   # slow down for it no harder than this
 CURB_SPOT_SEARCH_METERS: float = 150.0         # look this far ahead for a free spot (again as it drives)
 CURB_SPOT_MARGIN_METERS: float = 2.0           # (operator lane changes: room kept to a standing car)
 CURB_SPOT_MAX_BEND_DEG: float = 10.0           # no parking on a bend sharper than this
-CURB_SEARCH_SPEED_MPH: float = 15.0           # driving on in the lane, looking for a free spot
+CURB_SEARCH_SPEED_MPH: float = 12.0           # driving on in the lane, looking for a free spot
 CURB_CLEAR_BEFORE_INTERSECTION_METERS: float = 10.0   # no stopping this close before one (~30 ft)
 CURB_CLEAR_AFTER_INTERSECTION_METERS: float = 6.0     # ... or after one (~20 ft)
 PARALLEL_PARKING: bool = True                  # back into single spaces between parked cars
 PARK_MAX_WHEEL_ANGLE_DEG: float = 35.0         # steering lock used while parking (like a real car)
 PARKING_MAX_SECONDS: float = 45.0              # straightening up in the spot: at most this long ...
 PARKING_MAX_MOVES: int = 8                     # ... and this many forward / back moves
-PULL_OVER_DECEL_MPS2: float = 2.5              # slowing down for the spot
+PULL_OVER_DECEL_MPS2: float = 3.0              # slowing down for the spot (while moving over)
+PULL_OVER_FIRM_DECEL_MPS2: float = 4.5         # ... braking harder to still make a spot already chosen
+PULL_IN_SPEED_MPH: float = 10.0               # steering into a free stretch starts at up to this speed
 PULL_OVER_FOLLOW_GAP_METERS: float = 10.0      # looking for a spot: stop this far behind standing traffic
 CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors left by killed runs
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)

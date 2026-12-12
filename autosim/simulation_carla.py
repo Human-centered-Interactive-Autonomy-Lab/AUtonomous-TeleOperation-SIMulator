@@ -219,6 +219,7 @@ class CarlaSimulation(Simulation):
         self._parking: Optional[Dict[str, Any]] = None   # pulling over: the spot and how far into it
         self._pull_out: Optional[Dict[str, Any]] = None  # parked: steer back into the lane when leaving
         self.last_pull_over: Optional[Dict[str, Any]] = None   # how the last pull-over ended (curb gap...)
+        self.last_curb_scan = ""                                # the last curb scan (console line)
         self._turn_lane_wait_since: Optional[float] = None   # waiting to get into the lane for a turn
         self._agent_offset = 0.0                    # the offset BasicAgent follows now
         self._wanted_cars = 0
@@ -310,6 +311,7 @@ class CarlaSimulation(Simulation):
         self.curb_after_m = None
         self._parking = self._pull_out = None
         self.last_pull_over = None
+        self.last_curb_scan = ""
         self.passenger_dropped = False
         self.passenger_look = ""
         self.dropoff = None
@@ -2220,6 +2222,8 @@ class CarlaSimulation(Simulation):
         park = self._parking
         if park is not None and park["spot"] is not None:
             slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+            if park["spot"]["kind"] == "drive_in":
+                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
             to_start = max(0.0, park["spot"]["start_m"] - self.state.route_traveled_m)
             cap = min(cap, math.sqrt(slow * slow + 2.0 * settings.PULL_OVER_DECEL_MPS2 * to_start))
         return min(self.target_speed_mph * MPH_TO_MPS, cap) * 3.6
@@ -2235,12 +2239,20 @@ class CarlaSimulation(Simulation):
             control = self._drive(pulling_over=True)
             if park["spot"] is None and not self.state.waiting_for and self._parking is park:
                 self.state.waiting_for = "looking for a free spot"
+            elif park["spot"] is not None and self._parking is park and not self.direct_control:
+                # BasicAgent slows down gently (brake <= 0.3): brake for the spot ourselves when
+                # the car is faster than it should be there.
+                excess = self.state.speed_mps - self._pull_over_speed_cap_kmh() / 3.6
+                if excess > 0.3:
+                    control.throttle = 0.0
+                    control.brake = max(control.brake, min(0.6, 0.2 + 0.15 * excess))
             return control
         return self._park_step()
 
     def _plan_pull_over(self) -> None:
-        """Find the nearest free curb spot (again every half second, as things move), keep
-        the one found while it stays free, and take over the steering at its start."""
+        """Scan the curb ahead for the nearest free spot (again every half second, as things
+        move), keep the one found while it stays free and reachable, and take over the
+        steering at its start."""
         park = self._parking
         spot = park["spot"]
         traveled = self.state.route_traveled_m
@@ -2248,49 +2260,74 @@ class CarlaSimulation(Simulation):
             if self._begin_parking(spot):
                 return
             if traveled >= spot["start_m"] + 1.0:        # (a moment to finish a lane change)
-                print("[carla] Not lined up for the curb spot in time; looking further on.")
+                print("[carla] Not lined up for the curb spot in time (lane {} of {}, {:.1f} m/s); "
+                      "looking further on.".format(self.lane_offset, spot["lanes"], self.state.speed_mps))
                 park["spot"], park["next_search"] = None, 0.0
                 park["skip_to_m"] = spot["route_m"] + 1.0
                 spot = None
         now = time.monotonic()
-        if now < park["next_search"]:
-            return
+        if now < park["next_search"] or (spot is not None and traveled > spot["start_m"] - 3.0):
+            return                                       # (at its start: the parking step takes over)
         park["next_search"] = now + 0.5
         car = self._park_car()
-        ready_m, from_d, lanes_to_go = self._pull_over_start()
+        ready, from_d, lanes_to_go = self._pull_over_start()
         if spot is not None:
+            # Still free, and still reachable braking firmly if the car is running late?
+            firm, _, _ = self._pull_over_start(decel=settings.PULL_OVER_FIRM_DECEL_MPS2)
             obstacles = self._route_obstacles(spot["route_m"] - 40.0, spot["route_m"] + 30.0)
-            if self._spot_plan(spot["route_m"], car, obstacles, ready_m - 3.0, from_d, lanes_to_go,
-                               kinds=(spot["kind"],)) is not None:
-                return                                   # still free
-            print("[carla] The curb spot ahead is taken now; looking further on.")
+            why: List[str] = []
+            plan = self._spot_plan(spot["route_m"], car, obstacles, {k: v - 1.0 for k, v in firm.items()}, from_d,
+                                   lanes_to_go, kinds=(spot["kind"],), why=why)
+            if plan is not None:
+                if spot["start_m"] < firm[spot["kind"]] - 1.0:
+                    park["spot"] = plan                  # its first start is behind us: a later one
+                return
+            print("[carla] Cannot use the curb spot {:.0f} m ahead any more ({}); looking further on.".format(
+                spot["route_m"] - traveled, why[-1] if why else "?"))
             park["spot"] = None
-        found = self._find_curb_spot(car, ready_m, from_d, lanes_to_go)
+        scan: List[Tuple[float, str]] = []
+        found = self._find_curb_spot(car, ready, from_d, lanes_to_go, scan)
         park["searches"] += 1
+        report = self._scan_report(scan, found)
+        self.last_curb_scan = report
         if found is None:
-            if park["searches"] == 1:
-                print("[carla] No free curb spot within {:.0f} m yet; driving on in this lane and looking.".format(
-                    settings.CURB_SPOT_SEARCH_METERS))
+            if park["searches"] == 1 or now - park.get("reported", 0.0) > 5.0:
+                print("[carla] Curb scan ({:.1f} m/s, {} lane(s) from the curb lane): {}. No free spot within "
+                      "{:.0f} m yet; driving on in this lane and looking.".format(
+                          self.state.speed_mps, lanes_to_go, report, settings.CURB_SPOT_SEARCH_METERS))
+                park["reported"] = now
             return
         park["spot"] = found
         self.pull_over_end_m = found["route_m"]
         if self.lane_offset != found["lanes"]:
             self.lane_target = found["lanes"]           # into the lane next to the curb (when safe)
             self._overtaking, self._keep_lane_until_m = None, None
+        print("[carla] Curb scan ({:.1f} m/s, {} lane(s) from the curb lane): {}.".format(
+            self.state.speed_mps, lanes_to_go, report))
         print("[carla] Free curb spot {:.0f} m ahead: {}.".format(
             found["route_m"] - traveled, "pulling in" if found["kind"] == "drive_in" else
             "parallel parking into the space between parked cars"))
 
-    def _pull_over_start(self) -> Tuple[float, float, int]:
-        """(route_m where the car can start steering to the curb at the earliest, its place
-        across the curb lane then, lanes it must move right first)."""
+    def _pull_over_start(self, decel: Optional[float] = None) -> Tuple[Dict[str, float], float, int]:
+        """({way: route_m where the car can start it at the earliest} for "drive_in" (steering
+        in at PULL_IN_SPEED_MPH) and "parallel" (stopping beside the space at PULL_OVER_SPEED_MPH),
+        the car's place across the curb lane then, lanes it must move right first).
+
+        Like a driver, it brakes while it moves over: the earliest start is the longer of
+        the braking distance (at ``decel``, default PULL_OVER_DECEL_MPS2) and the lane changes."""
+        decel = decel or settings.PULL_OVER_DECEL_MPS2
         traveled, speed = self.state.route_traveled_m, self.state.speed_mps
         slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
+        entry = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
         here = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
         _, curb_lanes = _rightmost_lane(here)
         lanes_to_go = max(0, curb_lanes - self.lane_offset)
-        ready_m = traveled + max(0.0, speed * speed - slow * slow) / (2.0 * settings.PULL_OVER_DECEL_MPS2) + 1.0
-        ready_m += lanes_to_go * (self._lane_change_length() + 10.0)
+        moving_over = lanes_to_go * (self._lane_change_length() + 6.0)
+
+        def earliest(end_speed: float) -> float:
+            braking = max(0.0, speed * speed - end_speed * end_speed) / (2.0 * decel)
+            return traveled + max(braking, moving_over) + 1.0
+        ready = {"drive_in": earliest(entry), "parallel": earliest(slow)}
         from_d = 0.0
         if lanes_to_go == 0 and self.lane_target == self.lane_offset:
             ego = self.ego.get_location()
@@ -2298,23 +2335,49 @@ class CarlaSimulation(Simulation):
             lane = _lanes_over(here, curb_lanes, driving_only=True) if curb_lanes else here
             if lane is not None:
                 from_d = max(-0.5, min(0.5, lateral - self._lane_lateral(here, lane)))
-        return ready_m, from_d, lanes_to_go
+        return ready, from_d, lanes_to_go
 
-    def _find_curb_spot(self, car, ready_m: float, from_d: float, lanes_to_go: int) -> Optional[Dict[str, Any]]:
-        """The nearest spot (route_m of the car's middle when parked) the car can get into."""
+    def _find_curb_spot(self, car, ready: Dict[str, float], from_d: float, lanes_to_go: int,
+                        scan: Optional[List[Tuple[float, str]]] = None) -> Optional[Dict[str, Any]]:
+        """The nearest spot (route_m of the car's middle when parked) the car can get into,
+        scanning the curb ahead metre by metre.  With ``scan``: (route_m, why not) is added
+        for every place passed over."""
         park = self._parking
         traveled = self.state.route_traveled_m
         last = traveled + settings.CURB_SPOT_SEARCH_METERS
         self._extend_route_to(last + 40.0)
         obstacles = self._route_obstacles(traveled - 30.0, last + 30.0)
-        spot_m = max(ready_m + 4.0, park["not_before_m"], park["skip_to_m"])
+        # From just ahead of the car: a space can be backed into from beside the car in front
+        # of it, so its middle may be nearer than where the car can first steer in.
+        spot_m = max(traveled + car.half_length + 1.0, park["not_before_m"], park["skip_to_m"])
         tried: set = set()
         while spot_m <= last:
-            plan = self._spot_plan(spot_m, car, obstacles, ready_m, from_d, lanes_to_go, tried=tried)
+            why: List[str] = []
+            plan = self._spot_plan(spot_m, car, obstacles, ready, from_d, lanes_to_go, tried=tried, why=why)
             if plan is not None:
                 return plan
+            if scan is not None:
+                scan.append((spot_m, why[-1] if why else "?"))
             spot_m += 1.0
         return None
+
+    def _scan_report(self, scan: List[Tuple[float, str]], found: Optional[Dict[str, Any]]) -> str:
+        """The curb scan as one line: stretches ahead and why the car does not stop there."""
+        traveled = self.state.route_traveled_m
+        runs: List[List[Any]] = []
+        for route_m, why in scan:
+            if runs and runs[-1][2] == why and route_m - runs[-1][1] <= 1.5:
+                runs[-1][1] = route_m
+            else:
+                runs.append([route_m, route_m, why])
+        parts = [("{:.0f}-{:.0f} m {}" if b - a >= 1.0 else "{:.0f} m {}").format(
+            *((a - traveled, b - traveled, why) if b - a >= 1.0 else (a - traveled, why))) for a, b, why in runs[:10]]
+        if len(runs) > 10:
+            parts.append("...")
+        if found is not None:
+            parts.append("FREE at {:.0f} m ({})".format(
+                found["route_m"] - traveled, "pull in" if found["kind"] == "drive_in" else "back into the space"))
+        return "; ".join(parts) or "nothing ahead"
 
     def _route_obstacles(self, from_m: float, to_m: float) -> List[Tuple[float, float, float, float, float, bool, str]]:
         """Everything to keep clear of near the route between ``from_m`` and ``to_m``, as
@@ -2370,29 +2433,33 @@ class CarlaSimulation(Simulation):
         return any(junction["entry_m"] - before < to_m and junction["exit_m"] + after > from_m
                    for junction in self._route_junctions())
 
-    def _spot_plan(self, spot_m: float, car, obstacles, ready_m: float, from_d: float, lanes_to_go: int,
-                   kinds: Sequence[str] = ("drive_in", "parallel"),
-                   tried: Optional[set] = None) -> Optional[Dict[str, Any]]:
-        """How to get into the curb spot with the car's middle at ``spot_m``, or None if it cannot.
+    def _spot_plan(self, spot_m: float, car, obstacles, ready: Dict[str, float], from_d: float, lanes_to_go: int,
+                   kinds: Sequence[str] = ("drive_in", "parallel"), tried: Optional[set] = None,
+                   why: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        """How to get into the curb spot with the car's middle at ``spot_m``, or None if it cannot
+        (and then, with ``why``, the reason is added to it).  ``ready``: for each way in
+        ("drive_in", "parallel"), the route_m where the car can start it at the earliest.
         With ``tried`` (a search), a space between parked cars is checked at the places that
         suit backing in (set by the car in front), once per car in front."""
+        def no(reason: str) -> None:
+            if why is not None:
+                why.append(reason)
+            return None
         route = self.route
         half = car.half_length
         if spot_m + half + 10.0 > route.end_distance:
-            return None
+            return no("route end")
         if self._junction_near(spot_m - half, spot_m + half, settings.CURB_CLEAR_BEFORE_INTERSECTION_METERS,
                                settings.CURB_CLEAR_AFTER_INTERSECTION_METERS):
-            return None                                    # not in, or right next to, an intersection
+            return no("intersection")                      # not in, or right next to, an intersection
+        if self._bend(spot_m - half - 6.0, spot_m + half + 4.0) > settings.CURB_SPOT_MAX_BEND_DEG:
+            return no("bend")                              # a curve: not a place to park
         index = route.index_at(spot_m)
         waypoint = route.waypoints[index]
-        before = route.waypoints[route.index_at(spot_m - 25.0)]
-        after = route.waypoints[route.index_at(spot_m + 10.0)]
-        if abs(_yaw_change(before, after)) > settings.CURB_SPOT_MAX_BEND_DEG:
-            return None                                    # a bend: not a place to park
         _, lanes = _rightmost_lane(waypoint)
         lane = _lanes_over(waypoint, lanes, driving_only=True) if lanes else waypoint
         if lane is None:
-            return None
+            return no("no curb lane")
         lane_d = self._lane_lateral(waypoint, lane)
         curb_d = self._curb_edge(lane)
         target_d = max(0.0, curb_d - car.half_width - settings.PULL_OVER_EDGE_MARGIN_METERS)
@@ -2414,76 +2481,97 @@ class CarlaSimulation(Simulation):
                         and min(across) < from_d + car.half_width + 0.3:
                     return True
             return False
+
+        def approach_problem(start_m: float, end_m: float, kind: str) -> Optional[str]:
+            if start_m < ready[kind]:
+                return "too close to stop for"
+            if self._junction_near(start_m - half, end_m + half, 2.0, 2.0):
+                return "intersection"
+            if self._bend(start_m - half, end_m) > settings.CURB_SPOT_MAX_BEND_DEG:
+                return "bend"
+            if lane_blocked(start_m):
+                return "past a queue in the lane"
+            if lane_change_room and self._junction_near(start_m - lane_change_room, start_m,
+                                                        settings.LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS, 2.0):
+                return "no room to change lanes first"
+            return None
         end_s = -0.5 * car.wheelbase                       # rear axle when parked (middle at 0)
-        if parking.clearance(car.outline(end_s, target_d, 0.0), standing, moving=False)[0] < \
-                parking.PARK_CLEARANCE_M:
-            return None                                    # the spot itself is taken
-        lane_change_room = lanes_to_go * (self._lane_change_length() + 10.0)
+        if parking.clearance(car.outline(end_s, target_d, 0.0), standing, moving=False)[0] < parking.PARK_CLEARANCE_M:
+            return no("parked car / obstacle")             # the spot itself is taken
+        lane_change_room = lanes_to_go * (self._lane_change_length() + 6.0)
         plan = {"route_m": spot_m, "lanes": lanes, "target_d": target_d, "curb_d": curb_d, "from_d": from_d}
+        reason = None
         if "drive_in" in kinds:
             shortest = parking.pull_in_length(car, target_d - from_d)
             for length in sorted({round(max(1.4 * shortest, 10.0), 1), round(1.15 * shortest, 1),
                                   round(shortest, 1)}, reverse=True):
                 start_m = spot_m - length
-                if start_m < ready_m or self._junction_near(start_m - half, spot_m + half, 2.0, 2.0) or \
-                        lane_blocked(start_m):
-                    continue
-                if lane_change_room and self._junction_near(start_m - lane_change_room, start_m, settings.
-                                                            LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS, 2.0):
+                problem = approach_problem(start_m, spot_m, "drive_in")
+                if problem is not None:
+                    reason = reason or problem
                     continue
                 poses = parking.pull_in_poses(end_s - length, end_s, from_d, target_d)
                 if parking.path_clear(car, poses, standing, parking.STATIC_CLEARANCE_M, curb_d):
                     plan.update(kind="drive_in", start_m=start_m, length=length)
                     return plan
+                reason = "too short to pull in"
         if "parallel" not in kinds or not settings.PARALLEL_PARKING:
-            return None
+            return no(reason or "too short to pull in")
         # A single space between parked cars: back into it from beside the car in front.
         ahead = [o for o in standing if half - 0.1 <= min(c[0] for c in o.corners) <= half + 2.5
                  and max(c[1] for c in o.corners) > target_d - car.half_width + 0.3]
         if not ahead:
-            return None
+            return no(reason or "too short to pull in")
         front = min(ahead, key=lambda o: o.s)
         if tried is not None:
             # Where the car ends up in the space matters more than this 1 m search step: try it
             # with 2.4 m down to 0.7 m left in front (room for the nose to swing in).
             key = (front.name, round(front.s + spot_m, 1))
             if key in tried:
-                return None
+                return no(reason or "too short to pull in")
             tried.add(key)
             nose_room = min(c[0] for c in front.corners) - half
+            reasons: List[str] = []
             for room in (2.4, 1.9, 1.4, 1.0, 0.7):
-                plan = self._spot_plan(spot_m + nose_room - room, car, obstacles, ready_m, from_d, lanes_to_go,
-                                       kinds=("parallel",))
-                if plan is not None:
-                    return plan
-            return None
+                found = self._spot_plan(spot_m + nose_room - room, car, obstacles, ready, from_d, lanes_to_go,
+                                        kinds=("parallel",), why=reasons)
+                if found is not None:
+                    return found
+            # The most telling reason: one that would go away (too close) before "too short".
+            for telling in ("too close to stop for", "past a queue in the lane", "no room to change lanes first",
+                            "intersection", "bend"):
+                if telling in reasons:
+                    return no(telling)
+            return no("space too short to back into")
         left = min(c[1] for c in front.corners)            # the left side of the car in front
         side_d = min(left - 0.75 - car.half_width, target_d - 0.8)
         if side_d < -0.4 or left - side_d - car.half_width < 0.45:
-            return None                                    # it sticks out too far into the lane
+            return no("car in front sticks out")
         shift = target_d - side_d
         try:
             back = parking.parallel_park_length(car.radius, shift)
         except ValueError:
-            return None
+            return no("space too short to back into")
         side_s = end_s + back                              # rear axle beside the car in front
         approach = max(6.0, parking.pull_in_length(car, side_d - from_d)) if abs(side_d - from_d) > 0.15 else 6.0
         start_m = spot_m + (side_s - approach) - end_s
         stop_m = spot_m + side_s - end_s
-        if start_m < ready_m or self._junction_near(start_m - half, stop_m + half, 2.0, 2.0) or \
-                lane_blocked(start_m):
-            return None
-        if lane_change_room and self._junction_near(start_m - lane_change_room, start_m,
-                                                    settings.LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS, 2.0):
-            return None
+        problem = approach_problem(start_m, stop_m, "parallel")
+        if problem is not None:
+            return no(problem)
         if not parking.path_clear(car, parking.pull_in_poses(side_s - approach, side_s, from_d, side_d),
                                   standing, parking.STATIC_CLEARANCE_M, curb_d):
-            return None
+            return no("car in front sticks out")
         if not parking.path_clear(car, parking.parallel_park_poses(side_s, side_d, car.radius, shift),
                                   standing, parking.PARK_CLEARANCE_M, curb_d):
-            return None
+            return no("space too short to back into")
         plan.update(kind="parallel", start_m=start_m, side_s=side_s, side_d=side_d, shift=shift, length=approach)
         return plan
+
+    def _bend(self, from_m: float, to_m: float) -> float:
+        """How far (degrees) the route turns between from_m and to_m."""
+        route = self.route
+        return abs(_yaw_change(route.waypoints[route.index_at(from_m)], route.waypoints[route.index_at(to_m)]))
 
     def _park_car(self):
         """The AV's size and steering for parking (wheelbase and wheel lock from its physics)."""
@@ -2609,7 +2697,7 @@ class CarlaSimulation(Simulation):
         car = self._park_car()
         frame = self._spot_frame(spot["route_m"], spot["lanes"])
         s, d, psi = self._rear_axle_pose(car, frame)
-        if abs(d) > 0.9 or abs(psi) > 12.0:
+        if abs(d) > 1.2 or abs(psi) > 15.0:
             return False                                   # still changing lanes
         end_s = -0.5 * car.wheelbase
         if spot["kind"] == "drive_in":
@@ -2682,7 +2770,9 @@ class CarlaSimulation(Simulation):
             if blocker is not None:
                 return self._parking_wait(blocker, abort_after=10.0)
             park["blocked_since"] = None
-            wanted = min(slow, max(0.5, math.sqrt(2.0 * 1.0 * max(0.0, remaining - 0.1))))
+            if phase == "drive_in":
+                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
+            wanted = min(slow, max(0.5, math.sqrt(2.0 * 1.2 * max(0.0, remaining - 0.1))))
             throttle, brake = parking.speed_control(speed, wanted)
             return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake)
 
@@ -2928,7 +3018,7 @@ class CarlaSimulation(Simulation):
             options = waypoints[-1].next(ROUTE_STEP_METERS)
             if not options:
                 break
-            waypoints.append(min(options, key=lambda option: abs(_yaw_change(waypoints[-1], option))))
+            waypoints.append(_next_on_road(waypoints[-1], options))
             added += 1
         if added:
             self.route = _Route(waypoints, self.route.cumulative[0])
@@ -2940,7 +3030,7 @@ class CarlaSimulation(Simulation):
             options = waypoints[-1].next(ROUTE_STEP_METERS)
             if not options:
                 break
-            waypoints.append(min(options, key=lambda option: abs(_yaw_change(waypoints[-1], option))))
+            waypoints.append(_next_on_road(waypoints[-1], options))
             end += ROUTE_STEP_METERS
             added = True
         if added:
@@ -3600,13 +3690,14 @@ class CarlaSimulation(Simulation):
             options = waypoint.next(ROUTE_STEP_METERS)
             if not options:
                 break
-            if len(options) > 1 and turn:
-                change = [_yaw_change(waypoint, option) for option in options]
-                chosen = options[change.index(min(change) if turn == "left" else max(change))]
-                if abs(_yaw_change(waypoint, chosen)) > 20:
+            if len(options) > 1:
+                # Straight on if this lane can (else the smaller turn) -- or the turn asked for --
+                # into the lane that matches this one (right lane -> right lane).
+                chosen, _, _, change = _choose_way(waypoint, options, turn)
+                if turn and abs(change) > 20:
                     turn = ""
             else:
-                chosen = min(options, key=lambda option: abs(_yaw_change(waypoint, option)))
+                chosen = options[0]
             travelled += ROUTE_STEP_METERS
             waypoints.append(chosen)
             waypoint = chosen
@@ -3625,85 +3716,87 @@ class CarlaSimulation(Simulation):
         self.lane_offset = self.lane_target = 0
         self._overtaking = None
         self._keep_lane_until_m = None
-        self._set_agent_plan(self.route.waypoints[self.route_index:] or self.route.waypoints)
+        self._offset_changes = []
+        if not self._shift_plan(0):
+            self._set_agent_plan(self.route.waypoints[self.route_index:] or self.route.waypoints)
 
-    def _shift_plan(self, lanes: int) -> None:
-        """Follow the remaining route ``lanes`` lanes to the right (negative = left), 0 = original lane.
+    def _shift_plan(self, lanes: int) -> bool:
+        """Follow the remaining route ``lanes`` lanes to the right (negative = left), 0 = the
+        route's own lane.  False if there was nothing left to plan.
 
-        Through an intersection the plan stays in the lane the car is in (no lane
-        change inside it): from the last lane point before it, it takes that lane's own
-        way through -- the one that comes out heading where the route goes (so a left
-        turn from the left lane ends in the matching lane) -- and after it carries on in
-        the lane it came out in (no sideways jump at the exit)."""
+        The car keeps to its lane: through an intersection it takes its own lane's way
+        through -- the one that comes out heading where the route goes, into the matching
+        lane (right lane -> right lane) -- and carries on in the lane it came out in, as
+        it does where the route itself jumps to another lane (a planned lane change):
+        no lane change happens just because the route's line moves over.  (The lane a
+        turn needs is got into separately, before that intersection: _lane_to_keep.)"""
         remaining = self._remaining_route_waypoints()
         changing = lanes != self.lane_offset
         skip = max(1, int(round(self._lane_change_length() / ROUTE_STEP_METERS))) if changing else 1
         start_index = self.route_index + skip
         self.lane_offset = lanes
-        shifted, traced, through, changes = [], None, [], []
+        shifted, traced, way, changes = [], None, None, []
         for offset_in_list, waypoint in enumerate(remaining[skip:]):
             index = min(start_index + offset_in_list, len(self.route.cumulative) - 1)
-            if lanes == 0:
-                shifted.append(waypoint)                  # the route's own lane
-                traced = waypoint
-                continue
             if waypoint.is_junction:
-                if traced is not None and not traced.is_junction and not through:
-                    through = self._way_through(traced, index)
-                if through:
-                    traced = through.pop(0)
+                if way is None:                           # the route enters an intersection
+                    way = self._way_through(traced, index) if traced is not None and not traced.is_junction else []
+                    if not way and lanes == 0:
+                        way = "route"                     # (no way of our own: the route's)
+                if way == "route":
+                    shifted.append(waypoint)
+                    traced = waypoint
+                elif way:
+                    traced = way.pop(0)
                     shifted.append(traced)
                 continue                                  # (our way through may be shorter)
-            if through:                                   # ... or longer than the route's
-                shifted.extend(through)
-                traced, through = through[-1], []
-            if traced is not None and traced.is_junction:
-                # Just out of the intersection: which lane (relative to the route) are we in now?
+            if way and way != "route":                    # ... or longer than the route's
+                shifted.extend(way)
+                traced = way[-1]
+            way = None
+            target = waypoint if lanes == 0 else _lanes_over(waypoint, lanes, driving_only=True)
+            if traced is not None and (traced.is_junction or target is None or abs(
+                    target.transform.location.distance(traced.transform.location) - ROUTE_STEP_METERS) > 1.0):
+                # Out of an intersection, or the route's line jumps lanes here: which lane
+                # (relative to the route) is the car in now?  It stays in that one.
                 following = traced.next(ROUTE_STEP_METERS)
                 if following:
                     spot = following[0].transform.location
+                    right = waypoint.transform.get_right_vector()
+                    forward = waypoint.transform.get_forward_vector()
 
                     def miss(k):
-                        lane = _lanes_over(waypoint, k, driving_only=True) if k else waypoint
-                        return lane.transform.location.distance(spot) if lane is not None else 1e9
+                        lane = waypoint if k == 0 else _lanes_over(waypoint, k, driving_only=True)
+                        if lane is None:
+                            return 1e9
+                        dx, dy = spot.x - lane.transform.location.x, spot.y - lane.transform.location.y
+                        if abs(dx * forward.x + dy * forward.y) > 15.0:
+                            return 1e9
+                        return abs(dx * right.x + dy * right.y)
                     best = min(range(-4, 5), key=miss)
-                    if best != lanes and miss(best) < 2.0:
+                    if best != lanes and miss(best) < 1.5:
                         lanes = best
                         changes.append((self.route.cumulative[index], best))
-                        if lanes == 0:
-                            shifted.append(waypoint)
-                            traced = waypoint
-                            continue
-            target = _lanes_over(waypoint, lanes, driving_only=True)
+                        target = waypoint if lanes == 0 else _lanes_over(waypoint, lanes, driving_only=True)
             traced = target if target is not None else waypoint
             shifted.append(traced)
-        if shifted:
-            self._set_agent_plan(shifted)
-            self._offset_changes = changes
+        if not shifted:
+            return False
+        self._set_agent_plan(shifted)
+        self._offset_changes = changes
+        return True
 
     def _way_through(self, entry, route_index: int) -> List[Any]:
         """From lane point ``entry`` just before an intersection: the waypoints of that
-        lane's way through it whose exit heading best matches the route's."""
+        lane's way through it that comes out heading where the route goes, into the lane
+        that matches (right lane -> right lane, left lane -> left lane)."""
         waypoints = self.route.waypoints
         exit_index = route_index
         while exit_index < len(waypoints) - 1 and waypoints[exit_index].is_junction:
             exit_index += 1
-        exit_yaw = waypoints[exit_index].transform.rotation.yaw
-        best = None
-        for option in entry.next(ROUTE_STEP_METERS) or []:
-            points, current = [option], option
-            for _ in range(60):
-                if not current.is_junction:
-                    break
-                following = current.next(ROUTE_STEP_METERS)
-                if not following:
-                    break
-                current = following[0]
-                points.append(current)
-            miss = abs((current.transform.rotation.yaw - exit_yaw + 180.0) % 360.0 - 180.0)
-            if best is None or miss < best[0]:
-                best = (miss, [p for p in points if p.is_junction] or points[:1])
-        return best[1] if best is not None and best[0] < 35.0 else []
+        way = _choose_way(entry, entry.next(ROUTE_STEP_METERS) or [],
+                          exit_yaw=waypoints[exit_index].transform.rotation.yaw)
+        return list(way[1]) if way is not None else []
 
     # --- lane changes (all of them: pull over, operator, passing, returning) ----
 
@@ -3733,9 +3826,14 @@ class CarlaSimulation(Simulation):
         # Getting into the lane a turn needs: allowed as long as it is done before the
         # intersection; any other lane change keeps well clear of intersections.
         clearance = 1.0 if returning_for_turn else settings.LANE_CHANGE_CLEAR_OF_INTERSECTION_METERS
-        for junction in self._route_junctions():
-            if junction["entry_m"] - clearance < front + self._lane_change_length() and \
-                    junction["exit_m"] + 2.0 > front - 2 * self.ego.bounding_box.extent.x:
+        junctions = self._route_junctions()
+        after = settings.LANE_CHANGE_CLEAR_AFTER_INTERSECTION_METERS
+        if returning_for_turn and any(0.0 < junction["entry_m"] - front < self._lane_change_length() + 25.0
+                                      for junction in junctions):
+            after = 2.0                                   # the turn is just ahead: no time to settle first
+        rear = front - 2 * self.ego.bounding_box.extent.x
+        for junction in junctions:
+            if junction["entry_m"] - clearance < front + self._lane_change_length() and junction["exit_m"] + after > rear:
                 return "near an intersection"
         index = min(self.route_index, len(self.route.waypoints) - 1)
         ahead = min(index + int((LANE_CHANGE_SKIP_METERS + 10.0) / ROUTE_STEP_METERS), len(self.route.waypoints) - 1)
@@ -4825,6 +4923,78 @@ def _rightmost_lane(waypoint):
                 (right.lane_id > 0) != (waypoint.lane_id > 0):
             return rightmost, lanes
         rightmost, lanes = right, lanes + 1
+
+
+def _lanes_to_left(waypoint) -> int:
+    """How many driving lanes going ``waypoint``'s way are to the left of its lane."""
+    count, current = 0, waypoint
+    for _ in range(8):
+        left = current.get_left_lane()
+        if left is None or left.lane_type != carla.LaneType.Driving or (left.lane_id > 0) != (waypoint.lane_id > 0):
+            break
+        count, current = count + 1, left
+    return count
+
+
+def _junction_exit(option) -> Tuple[List[Any], Any]:
+    """Follow one way through an intersection from its first waypoint ``option``:
+    (its waypoints inside the intersection, the first waypoint after it)."""
+    points, current = [option], option
+    for _ in range(80):
+        if not current.is_junction:
+            break
+        following = current.next(ROUTE_STEP_METERS)
+        if not following:
+            break
+        current = following[0]
+        points.append(current)
+    return [p for p in points if p.is_junction] or points[:1], current
+
+
+def _choose_way(waypoint, options: List[Any], turn: str = "", exit_yaw: Optional[float] = None):
+    """Which of ``options`` (``waypoint.next()`` where the way splits, e.g. into an
+    intersection) a driver in ``waypoint``'s lane takes: (first waypoint, waypoints inside
+    the intersection, first waypoint after it, heading change in degrees, + = right), or
+    None if no way goes toward ``exit_yaw``.
+
+    The direction: toward ``exit_yaw`` if given (the route's), else ``turn`` ("left" /
+    "right"), else straight on if the lane can (otherwise the smaller turn, right before
+    left).  Of the ways that go there, the one that keeps the car's place among the lanes:
+    the right lane turns into the right lane, the left lane into the left lane.  (CARLA's
+    maps often let one lane turn into either; the wide turn into the far lane bends least
+    at first, so "least heading change" used to take the car into the wrong lane.)"""
+    ways = []
+    for option in options:
+        inside, out = _junction_exit(option)
+        ways.append((option, inside, out, _yaw_change(waypoint, out)))
+    if not ways:
+        return None
+    if exit_yaw is not None:
+        aim = (exit_yaw - waypoint.transform.rotation.yaw + 180.0) % 360.0 - 180.0
+        ways = [way for way in ways if abs((way[2].transform.rotation.yaw - exit_yaw + 180.0) % 360.0 - 180.0) < 35.0]
+        if not ways:
+            return None
+    elif turn == "right":
+        aim = max(way[3] for way in ways)
+    elif turn == "left":
+        aim = min(way[3] for way in ways)
+    else:
+        aim = min((way[3] for way in ways), key=lambda change: abs(change) + (5.0 if change < 0 else 0.0))
+    ways = [way for way in ways if abs(way[3] - aim) < 35.0] or ways
+    if len(ways) == 1:
+        return ways[0]
+    if aim < -30.0:                         # a left turn: keep the place counted from the left
+        place = _lanes_to_left(waypoint)
+        return min(ways, key=lambda way: (abs(_lanes_to_left(way[2]) - place), abs(way[3] - aim)))
+    place = _rightmost_lane(waypoint)[1]    # straight on / a right turn: counted from the right
+    return min(ways, key=lambda way: (abs(_rightmost_lane(way[2])[1] - place), abs(way[3] - aim)))
+
+
+def _next_on_road(waypoint, options: List[Any], turn: str = ""):
+    """The waypoint a road-following route takes from ``waypoint`` (see _choose_way)."""
+    if len(options) == 1:
+        return options[0]
+    return _choose_way(waypoint, options, turn)[0]
 
 
 def _walk_towards(walker, location, speed: float) -> bool:

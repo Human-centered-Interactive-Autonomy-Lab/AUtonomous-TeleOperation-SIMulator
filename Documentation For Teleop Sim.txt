@@ -1088,3 +1088,68 @@ TODO / NEXT TIME
 [ ] Open from before: reroute check (police_blockage); README Python
     note; better "NOT CONNECTED" message.
 ==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-12 (part 2: after testing #44 in CARLA)
+Pull requests: #46 (turn lanes + quick pull-over) - to merge
+==========================================================================
+
+WHAT I SAW IN CARLA (heavy traffic, Town10)
+-------------------------------------------
+1. At one intersection, every time: a right turn from the RIGHT lane ended
+   in the LEFT lane.
+2. Pull Over next to parked cars: it did not take the next free space; it
+   drove on, through the next light, and pulled over much later.
+
+CAUSES FOUND
+------------
+1. Turns: the route follows the road and, where a lane can go more than
+   one way, took "the way that bends least in the first 2 m". At some
+   Town10 intersections the right lane may turn right into EITHER lane of
+   the new road; the wide turn into the far (left) lane bends less at
+   first, so the route always went into the left lane there. Same for left
+   turns (into the right lane). The self-test could not see it: it measured
+   lanes relative to the route, and the route itself was in the wrong lane.
+2. Pull Over:
+   - It added the braking distance AND the lane-change distance (~33 m at
+     20 mph), so a space 20-30 m ahead counted as "too close" - and stayed
+     too close as the car rolled on. A driver brakes while moving over.
+   - The search started a few metres past that point, so a space right
+     ahead was never even looked at.
+   - CARLA's driving agent slows down gently (brake at most 0.3): the car
+     came to the spot faster than planned, and the spot was dropped.
+   - Any place within 25 m after a turn counted as "on a bend".
+
+FIXES  (#46)
+-------------
+- Turns keep the lane: right lane -> right lane, left lane -> left lane
+  (also when the car is not in the route's lane, and when a planned route
+  jumps lanes: the car stays in its lane and only moves over, safely, when
+  a turn ahead really needs it). No lane change until 10 m after an
+  intersection (unless a turn just ahead needs it).
+- Pull Over scans the curb right away and every 0.5 s, and prints it:
+    Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car
+    / obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)
+  Brakes (up to ~3 m/s^2) while moving over; brakes itself when the agent
+  is too slow to; keeps a chosen spot while it can still make it braking
+  firmly (4.5 m/s^2); steers into a free stretch at up to 10 mph.
+- In the fake: at 20 mph it now takes a space ~10 m ahead from the curb
+  lane, ~15 m ahead from the next lane (before: missed spaces 15-30 m
+  ahead from the left lane and drove ~240 m on).
+- Settings: PULL_OVER_DECEL_MPS2 2.5 -> 3.0, CURB_SEARCH_SPEED_MPH 15 -> 12;
+  new PULL_OVER_FIRM_DECEL_MPS2 4.5, PULL_IN_SPEED_MPH 10,
+  LANE_CHANGE_CLEAR_AFTER_INTERSECTION_METERS 10.
+- Self-test: checks every turn ends in the matching lane.
+- Tests: 111 (fake CARLA now slows like BasicAgent; new T-intersection
+  test with two ways through; "takes the space just ahead" tests).
+
+TODO / NEXT TIME
+----------------
+[ ] Merge #46, git pull, restart CarlaUE4.
+[ ] Same intersection again: right lane -> right lane now?
+[ ] Pull Over next to parked cars: copy the "Curb scan ..." line(s) and
+    any "Cannot use the curb spot ..." / "Not lined up ..." lines.
+[ ] python tools/carla_selftest.py -> send selftest_report.txt
+    (new line "Turns: N, into the matching lane: N").
+==========================================================================

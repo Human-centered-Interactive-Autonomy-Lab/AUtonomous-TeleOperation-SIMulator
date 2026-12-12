@@ -5,7 +5,7 @@ a parking lane -3 (y=8.0, 2.5 m wide) at the eastbound curb, westbound lanes 1 a
 No intersections.  The AV and background cars are simple kinematic cars:
 
 * the AV follows BasicAgent's plan (and its curb offset) with a pure-pursuit steer,
-  tracks the target speed (2.5 m/s^2 up, up to 6 m/s^2 down) and, like BasicAgent with
+  tracks the target speed (2.5 m/s^2 up, 2 m/s^2 down like BasicAgent; harder with its brake) and, like BasicAgent with
   ``use_bbs_detection``, brakes for any vehicle whose outline is on its path;
 * background cars drive their lane at a cruise speed (or the Traffic Manager's desired
   speed) with its lane offset, stop behind whatever is in front of them (by its real
@@ -275,7 +275,9 @@ class Ego(Vehicle):
         elif self.v < speed_target:
             self.v = min(speed_target, self.v + 2.5 * dt)
         else:
-            self.v = max(speed_target, self.v - 4.0 * dt)
+            # BasicAgent's speed controller brakes with at most 0.3 when slowing to a lower
+            # target speed: a gentle ~2 m/s^2 (the AV's own brake commands are firmer).
+            self.v = max(speed_target, self.v - 2.0 * dt)
         h = math.radians(self.yaw)
         self.loc = Location(self.loc.x + self.v * math.cos(h) * dt, self.loc.y + self.v * math.sin(h) * dt)
 
