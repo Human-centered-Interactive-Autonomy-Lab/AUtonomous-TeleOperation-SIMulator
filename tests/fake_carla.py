@@ -226,11 +226,25 @@ class Vehicle:
 
 
 class Ego(Vehicle):
+    WHEELBASE, MAX_STEER = 2.9, 70.0          # like CARLA's cars: wheels turn up to 70 deg at steer 1
+
     def __init__(self, world, lane, x, speed):
         super().__init__(world, lane, x, speed, "vehicle.tesla.model3", "hero")
 
+    def get_physics_control(self):
+        """Like CARLA: wheel positions in centimetres (front left, front right, rear left, rear right)."""
+        half = 100.0 * self.WHEELBASE / 2.0
+        wheels = [types.SimpleNamespace(max_steer_angle=self.MAX_STEER if k < 2 else 0.0,
+                                        position=Location(half if k < 2 else -half, (-80.0, 80.0)[k % 2]))
+                  for k in range(4)]
+        return types.SimpleNamespace(wheels=wheels)
+
     def step_av(self, sim, control, dt):
-        """Drive like BasicAgent: pure pursuit on its plan (+ offset), target speed, braking."""
+        """Drive like BasicAgent: pure pursuit on its plan (+ offset), target speed, braking --
+        or, while the AV steers itself (parking), like a car: a bicycle model of the controls."""
+        if getattr(sim, "direct_control", False):
+            return self.step_controls(control, dt)
+        self.v = max(0.0, self.v)
         plan = sim.agent.plan
         look = 4.0 + 0.5 * self.v
         target = None
@@ -254,6 +268,27 @@ class Ego(Vehicle):
             self.v = max(speed_target, self.v - 4.0 * dt)
         h = math.radians(self.yaw)
         self.loc = Location(self.loc.x + self.v * math.cos(h) * dt, self.loc.y + self.v * math.sin(h) * dt)
+
+    def step_controls(self, control, dt):
+        """Throttle / brake / steer / reverse as a kinematic bicycle (``v`` < 0 when reversing)."""
+        brake = 1.0 if getattr(control, "hand_brake", False) else control.brake
+        if brake > 0.0:
+            slower = 7.0 * brake * dt
+            self.v = 0.0 if abs(self.v) <= slower else self.v - math.copysign(slower, self.v)
+        else:
+            direction = -1.0 if control.reverse else 1.0
+            self.v += direction * 3.0 * control.throttle * dt
+            resist = 0.3 * dt
+            self.v = 0.0 if abs(self.v) <= resist else self.v - math.copysign(resist, self.v)
+        wheel = math.radians(max(-1.0, min(1.0, control.steer)) * self.MAX_STEER)
+        h = math.radians(self.yaw)
+        rear_x = self.loc.x - math.cos(h) * self.WHEELBASE / 2.0
+        rear_y = self.loc.y - math.sin(h) * self.WHEELBASE / 2.0
+        h += self.v * math.tan(wheel) / self.WHEELBASE * dt
+        rear_x += self.v * math.cos(h) * dt
+        rear_y += self.v * math.sin(h) * dt
+        self.yaw = math.degrees(h)
+        self.loc = Location(rear_x + math.cos(h) * self.WHEELBASE / 2.0, rear_y + math.sin(h) * self.WHEELBASE / 2.0)
 
 
 class Agent:

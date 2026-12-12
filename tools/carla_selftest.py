@@ -4,8 +4,10 @@ Drives a scenario in AV mode for a few minutes, presses Pull Over every so often
 and measures what matters for realism:
 
   * collisions of the AV (and what with),
-  * how close the AV came to other vehicles while pulling over,
-  * lane changes in or right next to intersections,
+  * every pull-over: parallel parked or pulled in, how far from the curb and how
+    straight, how close it came to moving and to parked vehicles, and how long it
+    stood still in the street while looking for a spot,
+  * lane changes: how many, and any in or right next to intersections,
   * background cars that disappeared (CARLA deleting them),
   * background cars standing still for a long time (stuck traffic),
   * the map's parked cars: how many were replaced by real parked vehicles.
@@ -74,11 +76,13 @@ def main() -> int:
     end = start + options.minutes * 60.0
     next_pull = start + options.pull_over_every
     pull_started = None
-    pulls = []                       # (result, closest metres, seconds)
-    pull_closest = 99.0
+    pulls = []                       # dicts: result, closest moving / parked (m), seconds, street stop (s)
+    pull_closest = pull_closest_parked = 99.0
+    street_stop = 0.0
     collisions_seen = 0
     collision_log = []
     lane_changes_near_junction = []
+    lane_changes = 0
     last_lane = None
     npc_ids = {car.id for car in sim._npc_cars}
     lost = 0
@@ -92,7 +96,7 @@ def main() -> int:
     while time.monotonic() < end:
         now = time.monotonic()
         state = sim.tick(now - last)
-        last = now
+        last_tick_at, last = last, now
 
         # Collisions.
         if state.collision_count > collisions_seen:
@@ -106,6 +110,7 @@ def main() -> int:
             width = sim.route.waypoints[index].lane_width or 3.5
             lane = int(round(lateral / width))
             if sim.mode == DrivingMode.AUTONOMOUS and last_lane is not None and lane != last_lane:
+                lane_changes += 1
                 front = state.route_traveled_m
                 near = any(j["entry_m"] - 8.0 <= front <= j["exit_m"] + 2.0 for j in sim._route_junctions())
                 if near:
@@ -116,14 +121,25 @@ def main() -> int:
         # Pull over now and then; measure how close it comes to other vehicles.
         if pull_started is None and now >= next_pull and sim.mode == DrivingMode.AUTONOMOUS:
             sim.pull_over()
-            pull_started, pull_closest, pull_collisions = now, 99.0, collisions_seen
+            pull_started, pull_collisions = now, collisions_seen
+            pull_closest = pull_closest_parked = 99.0
+            street_stop = 0.0
         if pull_started is not None:
             ego_transform = sim.ego.get_transform()
             for vehicle in world.get_actors().filter("vehicle.*"):
                 if vehicle.id == sim.ego.id:
                     continue
-                pull_closest = min(pull_closest, _outline_gap(ego_transform, sim.ego.bounding_box.extent,
-                                                              vehicle.get_transform(), vehicle.bounding_box.extent))
+                gap = _outline_gap(ego_transform, sim.ego.bounding_box.extent,
+                                   vehicle.get_transform(), vehicle.bounding_box.extent)
+                velocity = vehicle.get_velocity()
+                if math.hypot(velocity.x, velocity.y) > 0.5:
+                    pull_closest = min(pull_closest, gap)
+                else:
+                    pull_closest_parked = min(pull_closest_parked, gap)
+            parking = getattr(sim, "_parking", None)
+            if sim.mode == DrivingMode.PULLING_OVER and state.speed_mph < 0.5 and \
+                    (parking is None or parking.get("phase") == "seek"):
+                street_stop += now - last_tick_at        # standing in a driving lane, not yet parking
             done = sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING, DrivingMode.DROPPING_OFF,
                                 DrivingMode.ROUTE_COMPLETE, DrivingMode.PICKING_UP)
             if done or now - pull_started > 90.0:
@@ -132,7 +148,9 @@ def main() -> int:
                     "stopped: {}".format(sim.stop_reason or sim.mode) if done else "did not finish in 90 s"
                 if collisions_seen > pull_collisions:
                     result += " WITH COLLISION"
-                pulls.append((result, pull_closest, now - pull_started))
+                how = getattr(sim, "last_pull_over", None) if result.startswith("pulled over") else None
+                pulls.append({"result": result, "closest": pull_closest, "parked": pull_closest_parked,
+                              "seconds": now - pull_started, "street_stop": street_stop, "how": how})
                 pull_started = None
                 next_pull = now + options.pull_over_every
                 if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING):
@@ -180,8 +198,17 @@ def main() -> int:
     for entry in collision_log:
         say("   " + entry)
     say("Pull-overs: {}".format(len(pulls)))
-    for result, closest, seconds in pulls:
-        say("   {:<45} closest to another vehicle {:.1f} m, took {:.0f} s".format(result, closest, seconds))
+    for pull in pulls:
+        how = pull["how"]
+        if how:
+            detail = "{}, {:.2f} m ({:.1f} ft) from the curb, {:.0f} deg off straight".format(
+                "parallel parked" if how["kind"] == "parallel" else "pulled in", how["curb_gap_m"],
+                how["curb_gap_m"] / 0.3048, abs(how["heading_deg"]))
+        else:
+            detail = pull["result"]
+        say("   {:<62} closest: moving car {:.1f} m, parked car {:.1f} m; stood in the street {:.0f} s; "
+            "took {:.0f} s".format(detail, pull["closest"], pull["parked"], pull["street_stop"], pull["seconds"]))
+    say("Lane changes while driving: {}".format(lane_changes))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
@@ -194,8 +221,13 @@ def main() -> int:
     say("")
     checks = [
         ("no collisions", not collision_log),
-        ("pull-overs keep >= 0.5 m from other vehicles", all(c >= 0.5 for _, c, _ in pulls)),
-        ("every pull-over finished", all(r.startswith("pulled over") and "COLLISION" not in r for r, _, _ in pulls)),
+        ("pull-overs keep >= 0.5 m from moving vehicles", all(p["closest"] >= 0.5 for p in pulls)),
+        ("pull-overs keep >= 0.2 m from parked vehicles", all(p["parked"] >= 0.2 for p in pulls)),
+        ("every pull-over finished", all(p["result"].startswith("pulled over") and "COLLISION" not in p["result"]
+                                         for p in pulls)),
+        ("pull-overs end within 0.5 m (1.6 ft) of the curb, straight",
+         all(p["how"] and p["how"]["curb_gap_m"] <= 0.5 and abs(p["how"]["heading_deg"]) <= 6.0
+             for p in pulls if p["result"].startswith("pulled over"))),
         ("no lane changes in / next to intersections", not lane_changes_near_junction),
         ("no background cars disappeared", lost == 0),
         ("no background car stuck over 60 s", not stuck),

@@ -91,16 +91,42 @@ by hand (see `git status`).
 ### Self-test in CARLA (no GUI)
 
 `tools/carla_selftest.py` drives a scenario by itself for a few minutes,
-presses Pull Over every 45 s, and reports collisions, how close pull-overs
-come to other vehicles, lane changes in / next to intersections, background
-cars that disappeared or stood still for over a minute, and how many of the
-map's parked cars were replaced by real parked vehicles. It ends with PASS /
-FAIL lines and writes `selftest_report.txt`:
+presses Pull Over every 45 s, and reports collisions; for every pull-over,
+whether it parallel parked or pulled in, how far from the curb and how
+straight it ended, how close it came to moving and to parked cars, and how
+long it stood in the street; lane changes (and any in / next to
+intersections); background cars that disappeared or stood still for over a
+minute; and how many of the map's parked cars were replaced by real parked
+vehicles. It ends with PASS / FAIL lines and writes `selftest_report.txt`:
 
 ```bash
 python tools/carla_selftest.py                                   # heavy traffic, 6 min
 python tools/carla_selftest.py --battery scenarios/example_battery.csv --scenario blocked_lane --minutes 4
 ```
+
+### How the AV pulls over and keeps its lane
+
+* **Pull Over** picks the nearest free place at the right-hand curb that it
+  can still reach safely at its speed: never in or within about 10 m of an
+  intersection, not on a bend, and not past cars queued in its lane. It
+  keeps driving in its lane (with the right blinker) until it gets there, and
+  never stops in the street to wait for a spot.
+* A long free stretch: it steers in and stops about 1 ft (0.2-0.3 m) from
+  the curb, straight. A single space between parked cars (from about 7.5 m,
+  1.6 car lengths): it stops beside the car in front and **backs in**
+  (parallel parks), waiting first if a car is coming up behind.
+* If the spot gets taken on the way, it goes on to the next one. On resume
+  it pulls back out (backing up first if the space is tight) when traffic
+  leaves a gap. If it cannot get out, it asks for Manual Control.
+* The terminal explains each step ("Free curb spot 35 m ahead: parallel
+  parking...", "Pulled over 0.27 m (0.9 ft) from the curb, 1 deg off
+  straight").
+* **Lanes**: the AV stays in the lane it is in, through turns as well. It
+  changes lanes only to get around something blocking its lane (left lane
+  blocked: it moves right, and the other way round), when a turn can only be
+  made from another lane, or to reach the curb lane for a pull-over spot.
+  It never changes lanes in or next to an intersection. `KEEP_RIGHT = True`
+  in `autosim/settings.py` brings back "always return to the rightmost lane".
 
 ### Testing in heavy traffic
 

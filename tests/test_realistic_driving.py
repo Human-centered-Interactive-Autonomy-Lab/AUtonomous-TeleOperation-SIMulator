@@ -13,6 +13,7 @@ import fake_carla
 from fake_carla import Agent, EnvObject, Ego, Map, TrafficManager, Vehicle, Waypoint, World, outline_gap
 
 fake = fake_carla.install()
+from autosim import parking  # noqa: E402
 from autosim import simulation_carla as sc  # noqa: E402
 from autosim.simulation import DrivingMode  # noqa: E402
 
@@ -399,13 +400,34 @@ def test_detour_turn_uses_the_lane_that_has_the_turn():
         assert change is not None and (change < -30 if turn == "left" else change > 30), (start_lane, turn, change)
 
 
-def test_keeps_right_when_its_route_is_in_the_left_lane(fake_carla_module):
-    """E.g. it started in the left lane: it moves to the right lane (when clear) and stays."""
+def test_stays_in_its_lane_no_random_lane_changes(fake_carla_module):
+    """It started in the left lane with nothing in the way: it stays in the left lane."""
     clock = fake_carla_module
     sim, world, ego = make(clock, av_x=0.0, speed=9.0, lane=-1)
-    run(sim, world, ego, clock, 15.0)
-    assert abs(ego.loc.y - 5.25) < 0.3, ego.loc.y
-    assert sim.lane_offset == 1
+    ys = []
+    for _ in range(int(20 / DT)):
+        run(sim, world, ego, clock, DT)
+        ys.append(ego.loc.y)
+    assert max(abs(y - 1.75) for y in ys) < 0.2, (min(ys), max(ys))
+    assert sim.lane_offset == 0 and sim.lane_target == 0
+
+
+def test_after_going_around_a_stopped_car_it_stays_in_the_new_lane(fake_carla_module):
+    """A car stands in our (right) lane: the AV goes around it in the left lane and stays
+    there -- no lane change back for no reason."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, npcs=[(-2, 50.0, 0.0)])
+    stopped = sim._npc_cars[0]
+    stopped.cruise = 0.0
+    closest = 99.0
+    for _ in range(int(40 / DT)):
+        run(sim, world, ego, clock, DT)
+        closest = min(closest, box_gap(ego, stopped))
+        if ego.loc.x > 160.0:
+            break
+    assert closest > 0.5, closest
+    assert ego.loc.x > 160.0, ego.loc.x
+    assert abs(ego.loc.y - 1.75) < 0.3 and sim.lane_target == sim.lane_offset == -1, (ego.loc.y, sim.lane_target)
 
 
 def test_pull_over_from_the_left_lane_never_stops_in_the_street(fake_carla_module):
@@ -484,3 +506,164 @@ def test_pull_over_with_a_queue_of_traffic_ahead_ends_at_the_curb(fake_carla_mod
     assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
     assert closest > 0.5, closest
     assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb, not in the lane", ego.loc.y)
+
+
+# --- pulling over into the nearest free spot ------------------------------------------
+
+CURB_Y = 5.25 + 1.75 + 2.5          # the eastbound curb (right lane + the parking lane)
+PARKED_Y = CURB_Y - 1.0 - 0.3       # the AV's middle when parked a foot (0.3 m) from it
+
+
+def box_gap(a, b):
+    """True gap between two car outlines (boxes)."""
+    def corners(car):
+        transform = car.get_transform()
+        extent = car.bounding_box.extent
+        return parking.box_corners(transform.location.x, transform.location.y, transform.rotation.yaw,
+                                   extent.x, extent.y)
+    return parking.box_gap(corners(a), corners(b))
+
+
+def park(sim, world, ego, clock, seconds=90.0, watch=None):
+    """Run until the pull-over has ended; (closest box gap to any car, stops in the street)."""
+    closest, street_stops = [99.0], []
+    others = list(world.vehicles()) + list(sim._parked_cars)
+
+    def check():
+        for other in others:
+            if other is not ego:
+                closest[0] = min(closest[0], box_gap(ego, other))
+        if abs(ego.v) < 0.05 and ego.loc.y < 6.5 and sim.mode == DrivingMode.PULLING_OVER:
+            street_stops.append((round(ego.loc.x, 1), sim._parking["phase"] if sim._parking else None))
+        if watch is not None:
+            watch()
+        return sim.mode != DrivingMode.PULLING_OVER
+    for _ in range(int(seconds / DT)):
+        run(sim, world, ego, clock, DT)
+        if check():
+            break
+    return closest[0], street_stops
+
+
+def assert_at_the_curb(sim, ego):
+    assert sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.ROUTE_COMPLETE), (sim.mode, sim.stop_reason)
+    assert abs(ego.loc.y - PARKED_Y) < 0.15, ("about a foot from the curb", ego.loc.y)
+    assert abs(ego.yaw) < 3.0, ("straight", ego.yaw)
+    gap = sim.last_pull_over["curb_gap_m"]
+    assert 0.15 <= gap <= 0.45, gap
+
+
+def test_pull_over_squeezes_into_the_single_free_space_between_parked_cars(fake_carla_module):
+    """Parked cars all along the curb with one empty space: the AV parallel parks into it
+    (backing in), right at the curb -- it does not drive past the row looking for more room."""
+    clock = fake_carla_module
+    row = [30, 37, 44] + [x + 56.0 for x in range(0, 120, 7)]       # one space: 46.3 .. 53.7 (7.4 m)
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    closest, street_stops = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert sim.last_pull_over["kind"] == "parallel", sim.last_pull_over
+    assert 44 + 2.3 < ego.loc.x - 2.3 and ego.loc.x + 2.3 < 56 - 2.3, ego.loc.x
+    assert closest > 0.2, closest
+    assert all(phase == "alongside" or phase.startswith("reverse") or phase == "settle"
+               for _, phase in street_stops), street_stops      # only stopped beside the space to back in
+
+
+@pytest.mark.parametrize("space", [7.5, 8.0, 9.0, 11.0])
+@pytest.mark.parametrize("lane", [-2, -1])
+def test_pull_over_uses_any_single_space_long_enough_from_either_lane(fake_carla_module, space, lane):
+    """Whatever the size of the one free space (from about 1.6 car lengths) and whichever lane
+    the AV is in, it backs into that space rather than driving on past the row."""
+    clock = fake_carla_module
+    front = 44 + 4.6 + space
+    row = [30, 37, 44] + [front + x for x in range(0, 150, 7)]
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row, lane=lane)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    closest, _ = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert sim.last_pull_over["kind"] == "parallel", sim.last_pull_over
+    assert 44 + 2.3 < ego.loc.x - 2.3 and ego.loc.x + 2.3 < front - 2.3, ego.loc.x
+    assert closest > 0.3, closest
+
+
+def test_pull_over_drives_into_a_long_free_stretch_without_stopping_in_the_street(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    closest, street_stops = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert sim.last_pull_over["kind"] == "drive_in"
+    assert not street_stops, street_stops
+    assert ego.loc.x < 80.0, ("the nearest spot, not far on", ego.loc.x)
+
+
+def test_pull_over_never_parks_in_or_next_to_an_intersection(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=170.0, speed=9.0)
+    junction_road(sim, 170.0)
+    run(sim, world, ego, clock, 0.2)
+    sc.CarlaSimulation.pull_over(sim)
+    closest, street_stops = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    rear, front = ego.loc.x - 2.3, ego.loc.x + 2.3
+    assert front < 200.0 - 10.0 or rear > 222.0 + 6.0, (rear, front)
+    assert not street_stops, street_stops
+
+
+def test_pull_over_spot_taken_on_the_way_goes_on_to_the_next_one(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    run(sim, world, ego, clock, 0.6)
+    spot = sim._parking["spot"]
+    assert spot is not None
+    taken_x = spot["route_m"] - 20.0                    # (the route starts 20 m behind the AV)
+    other = Vehicle(world, -3, taken_x, 0.0)            # someone parks there first
+    other.loc = fake.Location(taken_x, 8.2)
+    other.static = True
+    world.actors.append(other)
+    closest, street_stops = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert abs(ego.loc.x - taken_x) > 4.6, (ego.loc.x, taken_x)
+    assert closest > 0.2, closest
+    assert all(phase not in (None, "seek", "drive_in") for _, phase in street_stops), street_stops
+
+
+def test_pulls_back_out_of_a_tight_spot_when_resumed(fake_carla_module):
+    clock = fake_carla_module
+    row = [30, 37, 44] + [x + 56.0 for x in range(0, 120, 7)]
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0, parked=row)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    park(sim, world, ego, clock)
+    assert sim.mode == DrivingMode.PULLED_OVER
+    sc.CarlaSimulation.resume_autonomy(sim)
+    closest = 99.0
+    for _ in range(int(25 / DT)):
+        run(sim, world, ego, clock, DT)
+        closest = min([closest] + [box_gap(ego, car) for car in sim._parked_cars])
+        if ego.loc.x > 120.0:
+            break
+    assert closest > 0.2, closest
+    assert ego.loc.x > 100.0 and abs(ego.loc.y - 5.25) < 0.3, (ego.loc.x, ego.loc.y)
+    assert sim.mode == DrivingMode.AUTONOMOUS and sim._pull_out is None
+
+
+def test_route_end_stops_at_the_curb_near_the_end(fake_carla_module):
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0)
+    sim.route = sc._Route([Waypoint(-2, x) for x in range(-20, 140, 2)])
+    sim._follow_route_lane()
+    closest, street_stops = park(sim, world, ego, clock)
+    for _ in range(int(60 / DT)):
+        if sim.mode != DrivingMode.AUTONOMOUS:
+            break
+        run(sim, world, ego, clock, DT)
+    closest, street_stops = park(sim, world, ego, clock)
+    assert_at_the_curb(sim, ego)
+    assert sim.mode == DrivingMode.ROUTE_COMPLETE
+    assert 140.0 - 20.0 - 30.0 - 5.0 < ego.loc.x < 140.0 + 40.0, ego.loc.x
