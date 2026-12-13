@@ -15,6 +15,8 @@ and measures what matters for realism:
     jumped elsewhere while the AV's cameras could see them,
   * background cars standing still for a long time, and why (a queue or a red light is
     fine; no reason a driver would wait for is stuck traffic),
+  * collisions among the background traffic (their own collision sensors), and whether
+    CARLA ran in lock-step (synchronous) mode and at how many frames a second,
   * the map's parked cars: how many were replaced by real parked vehicles.
 
 It ends with PASS / FAIL lines and writes the same text to a report file.
@@ -238,6 +240,9 @@ def main() -> int:
         time.sleep(max(0.0, tick - (time.monotonic() - now)))
 
     distance = (route_m_at[-1] - route_m_at[0]) if route_m_at else 0.0
+    npc_collisions = getattr(sim, "npc_collisions", 0)
+    lockstep = "lock-step, {:.3f} s per step".format(sim._step_seconds) if getattr(sim, "_lockstep", False) \
+        else "free-running (asynchronous)"
     sim.cleanup_scenario()
 
     say("")
@@ -270,7 +275,7 @@ def main() -> int:
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
-    waiting = ("red light", "queue", "the AV's turn", "cross traffic", "AV")
+    waiting = ("red light", "queue", "the AV's turn", "cross traffic", "AV", "pedestrian")
     stuck = sorted(((t, why) for t, why in long_stands.values() if why not in waiting), reverse=True)
     waited = sorted(((t, why) for t, why in long_stands.values() if why in waiting), reverse=True)
     say("Background cars that disappeared: {}".format(lost))
@@ -281,6 +286,9 @@ def main() -> int:
         len(waited), "  (" + ", ".join("{} {:.0f} s".format(why, t) for t, why in waited[:5]) + ")" if waited else ""))
     say("Background cars standing over 60 s for no such reason (stuck): {}{}".format(
         len(stuck), "  (" + ", ".join("{} {:.0f} s".format(why, t) for t, why in stuck[:5]) + ")" if stuck else ""))
+    per_ten_minutes = npc_collisions / max(options.minutes, 0.1) * 10.0
+    say("Background-car collisions: {} ({:.1f} per 10 minutes); CARLA ran {}".format(
+        npc_collisions, per_ten_minutes, lockstep))
     say("AV longest waits: " + (", ".join("{} {:.0f} s".format(k, v) for k, v in
                                           sorted(av_waits.items(), key=lambda kv: -kv[1])) or "none"))
     say("")
@@ -301,6 +309,7 @@ def main() -> int:
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),
+        ("background cars collide at most once per 10 minutes", per_ten_minutes <= 1.0),
         ("the AV made progress", distance > 200.0),
     ]
     for name, ok in checks:

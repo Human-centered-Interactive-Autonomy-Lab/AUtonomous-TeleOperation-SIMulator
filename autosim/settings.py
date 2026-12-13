@@ -64,6 +64,22 @@ CARLA_HOST: str = "127.0.0.1"          # machine running the CARLA server
 CARLA_PORT: int = 2000                 # CARLA's default RPC port
 CARLA_TIMEOUT_SECONDS: float = 30.0    # give up on a server call after this
 
+# Lock-step (CARLA's "synchronous mode") while a scenario runs: AUTOSIM advances
+# the world one step per frame, and CARLA's Traffic Manager plans every
+# background car for every step.  CARLA's documentation: the Traffic Manager "is
+# designed to work in synchronous mode ... Using TM in asynchronous mode can lead
+# to unexpected and undesirable results" -- background cars braking too late,
+# bumping into each other and the queues that follow.  Lock-step also keeps the
+# background pedestrians walking (CARLA moves them only when a client steps or
+# waits for the world).  The step follows the measured frame time, so simulated
+# time keeps pace with real time; a server slower than CARLA_STEP_MAX_SECONDS
+# per frame runs in slight slow motion instead of jerky steps.  If the server
+# stops answering steps, AUTOSIM goes back to the free-running mode by itself.
+# False: the free-running (asynchronous) mode of earlier versions.
+CARLA_SYNCHRONOUS_MODE: bool = True
+CARLA_STEP_MIN_SECONDS: float = 1.0 / 30.0
+CARLA_STEP_MAX_SECONDS: float = 0.1
+
 # Path to the CARLA "PythonAPI/carla" folder that contains the ``agents``
 # package (BasicAgent, route planner).  Leave empty to use the CARLA_ROOT
 # environment variable or the copy bundled in autosim/third_party.
@@ -342,6 +358,10 @@ PARKING_MAX_MOVES: int = 8                     # ... and this many forward / bac
 PULL_OVER_DECEL_MPS2: float = 3.0              # slowing down for the spot (while moving over)
 PULL_OVER_FIRM_DECEL_MPS2: float = 4.5         # ... braking harder to still make a spot already chosen
 PULL_IN_SPEED_MPH: float = 10.0               # steering into a free stretch starts at up to this speed
+# ... or faster, steering gently toward the curb while still braking (like a
+# driver) -- the car heads for the curb at once; this much sideways acceleration
+# at most where the S-bend is sharpest.
+PULL_IN_LATERAL_ACCEL_MPS2: float = 1.5
 PULL_OVER_FOLLOW_GAP_METERS: float = 10.0      # looking for a spot: stop this far behind standing traffic
 CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors left by killed runs
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)
@@ -368,6 +388,19 @@ NPC_STUCK_SECONDS: float = 20.0
 NPC_RELOCATE_MIN_DISTANCE_METERS: float = 120.0
 NPC_OUT_OF_SIGHT_METERS: float = 250.0
 NPC_PEDESTRIAN_IDLE_SECONDS: float = 10.0        # then a background pedestrian walks somewhere new
+# A background car standing still NPC_STUCK_SECONDS for no reason (after a
+# bump, or two cars waiting for each other) is treated like a broken-down car:
+# the cars behind it change lanes or drive around it (as around a scene
+# obstacle) instead of queuing behind it for good.  If its own way is clear, it
+# is first let go of the cars right around it for a few seconds so it can drive
+# off (the Traffic Manager can stay locked on a car it touched).
+NPC_GO_AROUND_STUCK_CARS: bool = True
+# Background cars (and the cars and pedestrians they hit) are reported in the
+# console when they collide; tools/carla_selftest.py counts them.
+NPC_COLLISION_SENSORS: bool = True
+# Cars added or moved during a scenario go only where no vehicle is this close
+# (none can run into a car that appears standing in its lane).
+NPC_SPAWN_CLEAR_METERS: float = 30.0
 # Scene obstacles (cones, barriers, debris, a parked truck): CARLA's background
 # cars never drive around anything.  AUTOSIM steers them past an obstacle that
 # leaves room in their lane, changes lanes when one is free, or -- like a
