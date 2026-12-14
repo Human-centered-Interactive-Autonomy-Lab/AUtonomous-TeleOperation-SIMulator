@@ -91,6 +91,9 @@ class _Route:
         # searched for a curb spot -- but the map, the trip's length and the route-end
         # pull-over go by this).
         self.destination_m = self.cumulative[-1]
+        # How far the route drives no road twice (None: all of it, as far as is known):
+        # the trip's end is never put past this (see CarlaSimulation._road_route).
+        self.loop_free_m: Optional[float] = None
 
     @property
     def end_distance(self) -> float:
@@ -343,8 +346,7 @@ class CarlaSimulation(Simulation):
 
         self._spawn_ego(scene)
         self._park_map_cars()
-        self.route = _Route(self._plan_route(self._ego_waypoint(), scene.route))
-        self._extend_route_past_junction()
+        self._set_trip_route(self._ego_waypoint(), scene.route)
         self.route_index = 0
         self.agent = self._BasicAgent(self.ego, target_speed=target_speed_mph * MPH_TO_KMH,
                                       opt_dict={"sampling_resolution": ROUTE_STEP_METERS,
@@ -377,7 +379,7 @@ class CarlaSimulation(Simulation):
             self.ego.set_target_velocity(carla.Vector3D(forward.x * speed, forward.y * speed, 0.0))
         self._set_lockstep(True)
         self._advance_world()
-        print("[carla] Scenario ready: route {:.0f} m, {} actors.".format(self.route.end_distance, len(scene.actors)))
+        print("[carla] Scenario ready: route {:.0f} m, {} actors.".format(self.destination_m, len(scene.actors)))
 
     def cleanup_scenario(self) -> None:
         self._set_lockstep(False)        # the server runs freely between scenarios (and after AUTOSIM)
@@ -3280,7 +3282,11 @@ class CarlaSimulation(Simulation):
             waypoints.append(_next_on_road(waypoints[-1], options))
             added += 1
         if added:
-            self.route = _Route(waypoints, self.route.cumulative[0])
+            old = self.route
+            self.route = _Route(waypoints, old.cumulative[0])
+            self.route.loop_free_m = old.loop_free_m
+            if old.destination_m < old.end_distance - 0.01:
+                self.route.destination_m = old.destination_m     # (a trip end set before the end stays)
 
     def _extend_route_to(self, route_m: float) -> None:
         """Lengthen the route along the road until it reaches ``route_m`` (and re-plan in the current lane)."""
@@ -3294,9 +3300,9 @@ class CarlaSimulation(Simulation):
             added = True
         if added:
             self._junctions_extended_from = self.route      # same route, longer: keep intersection state
-            destination = self.route.destination_m
-            self.route = _Route(waypoints, self.route.cumulative[0])
-            self.route.destination_m = destination
+            old = self.route
+            self.route = _Route(waypoints, old.cumulative[0])
+            self.route.destination_m, self.route.loop_free_m = old.destination_m, old.loop_free_m
             self._shift_plan(self.lane_offset)
 
     def _pull_over_obstacle(self, reach: float, lane_only: bool = False) -> Optional[Tuple[float, Any]]:
@@ -3632,9 +3638,7 @@ class CarlaSimulation(Simulation):
 
     def _follow_new_route(self, length_m: float) -> None:
         """Leave the curb in AV mode and follow the road for ``length_m`` from here."""
-        start = self._ego_waypoint()
-        self.route = _Route(self._plan_route(start, RouteSpec({"length_m": length_m})), self.state.route_traveled_m)
-        self._extend_route_past_junction()
+        self._set_trip_route(self._ego_waypoint(), RouteSpec({"length_m": length_m}), self.state.route_traveled_m)
         self.route_index = 0
         self._choose_trip_end()
         self.state.route_length_m = self.destination_m   # the session reads it this frame
@@ -3655,15 +3659,16 @@ class CarlaSimulation(Simulation):
         in an intersection or on a bend), the one nearest the planned end: the waiting
         passenger stands there, and the car stops right beside them.  (The planned end
         was anywhere -- often beside parked cars, so the car drove on past the passenger.)"""
-        planned, window = self.route.end_distance, settings.TRIP_END_SPOT_WINDOW_METERS
+        planned, window = self.route.destination_m, settings.TRIP_END_SPOT_WINDOW_METERS
         self._extend_route_to(planned + window + 40.0)       # (room to look -- and to pull in -- past it)
+        last = self.route.loop_free_m if self.route.loop_free_m is not None else float("inf")
         car = self._park_car()
         obstacles = self._route_obstacles(planned - window - 40.0, planned + window + 40.0)
         anywhere = {"drive_in": -1e9, "parallel": -1e9}
         earliest = self.state.route_traveled_m + settings.ROUTE_END_PULL_OVER_START_METERS + 20.0
         for delta in sorted(range(-int(window), int(window) + 1), key=abs):
-            if planned + delta < earliest:
-                continue
+            if planned + delta < earliest or planned + delta > last:
+                continue                     # (not where the route would drive a road a second time)
             if self._spot_plan(planned + delta, car, obstacles, anywhere, 0.0, 0, tried=set()) is not None:
                 self.destination_m = planned + delta
                 if delta:
@@ -4087,25 +4092,85 @@ class CarlaSimulation(Simulation):
             if plan:
                 return [waypoint for waypoint, _ in plan]
             print("[carla] No route to the destination; following the road instead.")
-        # Follow the road, going straight at junctions (or turning once, for detours).
-        waypoints, travelled, waypoint = [start], 0.0, start
-        turn = turn_at_first_junction
-        while travelled < spec.length_m:
-            options = waypoint.next(ROUTE_STEP_METERS)
-            if not options:
-                break
-            if len(options) > 1:
-                # Straight on if this lane can (else the smaller turn) -- or the turn asked for --
-                # into the lane that matches this one (right lane -> right lane).
-                chosen, _, _, change = _choose_way(waypoint, options, turn)
-                if turn and abs(change) > 20:
-                    turn = ""
+        # Follow the road, going straight at junctions (or turning once, for detours) --
+        # never onto a road it has already driven.
+        return self._road_route(start, spec.length_m, turn_at_first_junction)[0]
+
+    def _set_trip_route(self, start, spec: RouteSpec, start_distance: float = 0.0) -> None:
+        """self.route for a new trip from ``start``: the trip's route, and past its end
+        (the destination) up to TRIP_ROOM_AFTER_END_METERS more of road, still driving no
+        road twice where the roads allow -- where a curb spot past the end is looked for."""
+        if spec.destination is not None or spec.destination_spawn_point is not None:
+            self.route = _Route(self._plan_route(start, spec), start_distance)
+            self._extend_route_past_junction()
+            return
+        waypoints, state = self._road_route(start, spec.length_m)
+        trip_end = len(waypoints) - 1
+        more, _ = self._road_route(waypoints[-1], settings.TRIP_ROOM_AFTER_END_METERS, state=state,
+                                   clear_of_junctions=False, best_effort=True)
+        self.route = _Route(waypoints + more[1:], start_distance)
+        self.route.destination_m = self.route.cumulative[trip_end]
+        self.route.loop_free_m = self.route.end_distance
+        self._extend_route_past_junction()
+
+    def _road_route(self, start, length_m: float, turn: str = "", state: Optional[Tuple[frozenset, Any]] = None,
+                    clear_of_junctions: bool = True, best_effort: bool = False) -> Tuple[List[Any], Tuple[frozenset, Any]]:
+        """A route following the road from ``start`` for ``length_m``, ending clear of
+        intersections (ROUTE_END_CLEAR_OF_JUNCTION_METERS), and the roads it drove (for
+        going on from its end: ``state``).  Straight on at junctions (or the turn asked
+        for, once) -- but never onto a road it has already driven: where the way it
+        would take leads back onto one, the last junction before that takes another way.
+        So a route never passes its own end and then comes back to it.  (It used to go
+        straight on everywhere: on Town10 an 800 m route lapped the ~600 m outer ring,
+        drove past the destination and went round the block again to reach it.)
+        Where no way is long enough (or the search takes too long: ROUTE_SEARCH_MAX_STEPS),
+        the longest one found, and a note (not with ``best_effort``)."""
+        steps = max(1, int(math.ceil(length_m / ROUTE_STEP_METERS - 1e-6)))
+        clear = max(1, int(settings.ROUTE_END_CLEAR_OF_JUNCTION_METERS / ROUTE_STEP_METERS)) if clear_of_junctions else 0
+        most = steps + int(settings.ROUTE_END_MAX_EXTENSION_METERS / ROUTE_STEP_METERS)
+        budget = [settings.ROUTE_SEARCH_MAX_STEPS]
+        best: List[Any] = [([start], state or (frozenset(), _road_key(start)))]
+
+        def done(path) -> bool:
+            return len(path) > steps and (len(path) > most or clear == 0 or not any(w.is_junction for w in path[-clear:]))
+
+        def search(path: List[Any], visited: frozenset, current: Any, turn: str):
+            while not done(path):
+                options = path[-1].next(ROUTE_STEP_METERS)
+                budget[0] -= 1
+                if not options or budget[0] <= 0:
+                    break
+                ways = _ways_in_order(path[-1], options, turn) if len(options) > 1 else [(options[0], turn)]
+                budget[0] -= 10 * (len(options) - 1)          # (following each way through the intersection)
+                if len(ways) > 1:
+                    for option, after in ways:
+                        entered = _enter_road(option, visited, current)
+                        if entered is not None:
+                            found = search(path + [option], entered[0], entered[1], after)
+                            if found is not None:
+                                return found
+                    break
+                option, turn = ways[0]
+                entered = _enter_road(option, visited, current)
+                if entered is None:
+                    break                              # back onto a road already driven
+                visited, current = entered
+                path.append(option)
             else:
-                chosen = options[0]
-            travelled += ROUTE_STEP_METERS
-            waypoints.append(chosen)
-            waypoint = chosen
-        return waypoints
+                return path, (visited, current)
+            if len(path) > len(best[0][0]):
+                best[0] = (path, (visited, current))
+            return None
+
+        visited, current = state or (frozenset(), _road_key(start))
+        found = search([start], visited, current, turn)
+        if found is not None:
+            return found
+        path, end_state = best[0]
+        if not best_effort and len(path) <= steps:
+            print("[carla] Route: {:.0f} m instead of {:.0f} m (the roads from here allow no longer route that "
+                  "drives no street twice).".format((len(path) - 1) * ROUTE_STEP_METERS, length_m))
+        return path, end_state
 
     def _set_agent_plan(self, waypoints: List[Any]) -> None:
         self._offset_changes = []
@@ -5590,6 +5655,56 @@ def _choose_way(waypoint, options: List[Any], turn: str = "", exit_yaw: Optional
         return min(ways, key=lambda way: (abs(_lanes_to_left(way[2]) - place), abs(way[3] - aim)))
     place = _rightmost_lane(waypoint)[1]    # straight on / a right turn: counted from the right
     return min(ways, key=lambda way: (abs(_rightmost_lane(way[2])[1] - place), abs(way[3] - aim)))
+
+
+def _road_key(waypoint) -> Any:
+    """(road, direction) of a waypoint outside intersections, None inside one."""
+    if waypoint.is_junction:
+        return None
+    return (getattr(waypoint, "road_id", None), waypoint.lane_id > 0)
+
+
+def _enter_road(waypoint, visited: frozenset, current: Any) -> Optional[Tuple[frozenset, Any]]:
+    """A road-following route moves on to ``waypoint``: the roads driven before the one it
+    is on (``visited``) and that one (``current``) after it, or None if ``waypoint`` is on
+    a road already driven (either way along it)."""
+    key = _road_key(waypoint)
+    if key is None or key == current:
+        return visited, current
+    roads = visited | ({current[0]} if current is not None else frozenset())
+    if key[0] in roads:
+        return None
+    return roads, key
+
+
+def _ways_in_order(waypoint, options: List[Any], turn: str = "") -> List[Tuple[Any, str]]:
+    """Where ``waypoint``'s lane splits (e.g. into an intersection): the ways a
+    road-following route tries, in order, as (first waypoint, turn still to make after
+    it).  First the one _choose_way takes (straight on, or the turn asked for), then one
+    per other way out (the smaller turn first, right before left), each into the lane
+    that matches.  A turn asked for and not made yet allows only its own way."""
+    first = _choose_way(waypoint, options, turn)
+    if first is None:
+        return [(options[0], turn)]
+    after = "" if turn and abs(first[3]) > 20 else turn
+    if turn:
+        return [(first[0], after)]
+
+    def way_out(out) -> Tuple[Any, bool]:
+        return getattr(out, "road_id", None), out.lane_id > 0          # (the road it comes out on)
+
+    taken = {way_out(first[2])}
+    others: Dict[Any, List[Any]] = {}
+    for option in options:
+        key = way_out(_junction_exit(option)[1])
+        if key not in taken:
+            others.setdefault(key, []).append(option)
+    ranked = []
+    for group in others.values():
+        way = _choose_way(waypoint, group)
+        if way is not None:
+            ranked.append((abs(way[3]) + (5.0 if way[3] < 0 else 0.0), way[0]))
+    return [(first[0], "")] + [(option, "") for _, option in sorted(ranked, key=lambda item: item[0])]
 
 
 def _next_on_road(waypoint, options: List[Any], turn: str = ""):

@@ -436,6 +436,13 @@ ROUTE_END_CLEAR_OF_JUNCTION_METERS: float = 20.0
 ROUTE_END_MAX_EXTENSION_METERS: float = 60.0
 ROUTE_END_SPOT_WINDOW_METERS: float = 30.0   # the route-end curb spot: from this far before the end
 TRIP_END_SPOT_WINDOW_METERS: float = 40.0    # a new trip ends at the free curb spot nearest its planned end, within this
+# Routes that follow the road (a "length_m" route, a pickup or drop-off trip) never
+# drive the same street twice, so they never pass their own end and come back to it:
+# where going straight on would lead back onto a street already driven, the last
+# junction before that takes another way.  The search looks at no more than this many
+# 2 m steps of road (a fraction of a second); then it takes the longest route found.
+ROUTE_SEARCH_MAX_STEPS: int = 6000
+TRIP_ROOM_AFTER_END_METERS: float = 100.0    # ... and the road past a trip's end, where a curb spot is looked for
 
 # At the end of the route a passenger gets out on the curb side, walks to the
 # sidewalk and away, and disappears.  The route is complete once they are gone.

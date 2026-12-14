@@ -77,6 +77,16 @@ class Hotspot:
 
 MIN_WIDTH, MIN_HEIGHT = 1024, 700      # smaller: controls no longer fit
 
+
+def _set_cursor(name: str) -> None:
+    """The mouse pointer: one of pygame's system cursors (e.g. a four-way arrow while the map
+    is dragged).  Not every pygame / platform has them: then it stays as it is."""
+    try:
+        pygame.mouse.set_cursor(getattr(pygame, name))
+    except (AttributeError, TypeError, pygame.error):
+        pass
+
+
 class OperatorInterface:
     """Owns the window; draws a session and turns clicks into session calls."""
 
@@ -94,6 +104,12 @@ class OperatorInterface:
         self.show_notification_list = False
         self.alert_scroll = 0
         self.map_meters_across = settings.MAP_DEFAULT_METERS_ACROSS
+        # The map stays where it is while the car drives (it used to re-centre on the car
+        # every frame): the operator moves it by dragging it, or presses Center.
+        self.map_center: Optional[Tuple[float, float]] = None     # map point at the middle of the panel
+        self._map_drag: Optional[Tuple[int, int]] = None           # last mouse position while dragging
+        self._press_position = (0, 0)                               # where the mouse button went down
+        self._map_scale = 1.0                                       # pixels per metre, as last drawn
         self._road_cache: List[List[Tuple[float, float]]] = []
         self.offline = False          # no simulator: black cameras, inactive buttons
         self.resize(screen.get_size())
@@ -137,6 +153,8 @@ class OperatorInterface:
         self.open_notification = None
         self.show_notification_list = False
         self.alert_scroll = 0
+        self.map_center = None              # first drawn centred on the car
+        self._end_map_drag()
         self._camera_cache.clear()
         self._road_cache = session.simulation.road_polylines()
         self.offline = session.simulation.is_offline
@@ -161,12 +179,18 @@ class OperatorInterface:
                 self.resize(self.screen.get_size())
             if event.type == pygame.MOUSEMOTION:
                 self._hover = event.pos
+                if self._map_drag is not None:
+                    if event.buttons and not event.buttons[0]:
+                        self._end_map_drag()          # (let go outside the window)
+                    else:
+                        self._pan_map(event.pos)
             if session is None:
                 continue
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if clicked:
                     continue        # a second click before the screen is redrawn would hit stale buttons
                 clicked = True
+                self._press_position = event.pos
                 for hotspot in sorted(self._hotspots, key=lambda h: -h.layer):
                     if hotspot.rect.collidepoint(event.pos):
                         hotspot.on_press()
@@ -431,9 +455,25 @@ class OperatorInterface:
         pygame.draw.rect(self.screen, C["map_background"], content)
         state = session.shown_state      # delayed like the video
         scale = content.width / self.map_meters_across
+        self._map_scale = scale
+        if self.map_center is None:      # a new scenario: start centred on the car (where it is now)
+            self.map_center = (session.vehicle_state.x, session.vehicle_state.y)
+        center_x, center_y = self.map_center
 
         def to_screen(point: Tuple[float, float]) -> Tuple[float, float]:
-            return (content.centerx + (point[0] - state.x) * scale, content.centery + (point[1] - state.y) * scale)
+            return (content.centerx + (point[0] - center_x) * scale, content.centery + (point[1] - center_y) * scale)
+
+        def start_drag() -> None:
+            self._map_drag = self._press_position
+            _set_cursor("SYSTEM_CURSOR_SIZEALL")
+
+        def end_drag() -> None:
+            if self._map_drag is not None and self.map_center is not None:
+                session.log("map_pan", center_x=round(self.map_center[0], 1), center_y=round(self.map_center[1], 1))
+            self._end_map_drag()
+
+        # The whole map can be dragged (the buttons on it take their clicks first).
+        self._hotspots.append(Hotspot(content, start_drag, end_drag, layer=-1))
 
         previous_clip = self.screen.get_clip()
         self.screen.set_clip(content)
@@ -449,24 +489,39 @@ class OperatorInterface:
         for point in session.simulation.hazard_points():
             x, y = to_screen(point)
             pygame.draw.polygon(self.screen, C["map_hazard"], [(x, y - 6), (x - 5, y + 4), (x + 5, y + 4)])
+        # The car; off the shown part of the map: at its edge, ringed, in the car's direction.
+        car_x, car_y = to_screen((state.x, state.y))
+        inside = content.inflate(-28, -28)
+        off_map = not inside.collidepoint(car_x, car_y)
+        if off_map:
+            car_x = min(max(car_x, inside.left), inside.right)
+            car_y = min(max(car_y, inside.top), inside.bottom)
+            pygame.draw.circle(self.screen, C["map_ego"], (int(car_x), int(car_y)), 13, 2)
         heading = math.radians(state.yaw_degrees)
-        tip = (content.centerx + math.cos(heading) * 11, content.centery + math.sin(heading) * 11)
-        left = (content.centerx + math.cos(heading + 2.5) * 8, content.centery + math.sin(heading + 2.5) * 8)
-        right = (content.centerx + math.cos(heading - 2.5) * 8, content.centery + math.sin(heading - 2.5) * 8)
+        tip = (car_x + math.cos(heading) * 11, car_y + math.sin(heading) * 11)
+        left = (car_x + math.cos(heading + 2.5) * 8, car_y + math.sin(heading + 2.5) * 8)
+        right = (car_x + math.cos(heading - 2.5) * 8, car_y + math.sin(heading - 2.5) * 8)
         pygame.draw.polygon(self.screen, C["map_ego"], [tip, left, right])
         self.screen.set_clip(previous_clip)
 
-        # Zoom buttons (top right) and tool buttons (top left).
+        # Zoom and Center buttons (top right) and tool buttons (top left).
         size = int(self.fonts["title"].get_height() * 1.1)
         zoom_in = Rect(content.right - 2 * size - 6, content.y + 4, size, size)
         zoom_out = Rect(content.right - size - 2, content.y + 4, size, size)
         self._button(zoom_in, "+", "normal", lambda: self._zoom(1 / settings.MAP_ZOOM_STEP, session))
         self._button(zoom_out, "-", "normal", lambda: self._zoom(settings.MAP_ZOOM_STEP, session))
+        center_width = self.fonts["small"].size("Center")[0] + 20
+        center = Rect(zoom_in.x - center_width - 4, content.y + 4, center_width, size)
+
+        def center_on_car() -> None:
+            self.map_center = (state.x, state.y)
+            session.log("map_center")
+        self._button(center, "Center", "normal", center_on_car, font="small", highlighted=off_map)
         x, y = content.x + 4, content.y + 4
         button_height = int(self.fonts["small"].get_height() * 1.7)
         for action in actions.actions_in_group("map", session.scenario.hidden_buttons):
             width = self.fonts["small"].size(action.label)[0] + 24
-            if x + width > zoom_in.x - 6 and x > content.x + 4:     # no room before the zoom buttons:
+            if x + width > center.x - 6 and x > content.x + 4:      # no room before the map buttons:
                 x, y = content.x + 4, y + button_height + 4           # next row
             self._action_button(Rect(x, y, width, button_height), action, session, font="small")
             x += width + 4
@@ -478,6 +533,20 @@ class OperatorInterface:
         self.screen.blit(gps_surface, (box.x + 5, box.y + 2))
         self._blit_text("{:.0f} m".format(self.map_meters_across), "small", C["text_dim"],
                         (content.right - 4, content.bottom - 4), anchor="bottomright")
+
+    def _pan_map(self, position: Tuple[int, int]) -> None:
+        """Dragging the map: the map point under the mouse stays under it."""
+        if self._map_drag is None or self.map_center is None:
+            return
+        dx, dy = position[0] - self._map_drag[0], position[1] - self._map_drag[1]
+        scale = self._map_scale or 1.0
+        self.map_center = (self.map_center[0] - dx / scale, self.map_center[1] - dy / scale)
+        self._map_drag = position
+
+    def _end_map_drag(self) -> None:
+        if self._map_drag is not None:
+            self._map_drag = None
+            _set_cursor("SYSTEM_CURSOR_ARROW")
 
     def _zoom(self, factor: float, session: ScenarioSession) -> None:
         self.map_meters_across = min(settings.MAP_MAX_METERS_ACROSS,

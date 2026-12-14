@@ -17,7 +17,10 @@ AUTOSIM records what the operator did and when.
 * **Operator interface**: five camera views (front, left, right, rear,
   top-down), speed, alerts, notification bell, decision prompts with answer
   buttons, vehicle status with detailed sensor view, map with route, GPS and
-  routing tools, route progress, and action buttons (E-STOP, Pull Over,
+  routing tools (the map stays put while the car drives: drag it with the
+  mouse to look around, **Center** brings the car back into view; a car
+  off the shown part is drawn at the edge, ringed), route progress, and
+  action buttons (E-STOP, Pull Over,
   Manual Control, Resume AV, emergency and fleet services, talk to the
   passenger or to people outside, honk, hazard lights).
 * **Scenario batteries in a CSV file.** Each row is one scenario. Any value
@@ -188,6 +191,17 @@ recorded in the session folder `data/TRAFFIC_<date>_<time>/`:
   (`details` -> `other`), plus the AV's mode and speed at that moment. A
   collision while the AV is stopped (speed 0) usually means another car ran
   into it.
+
+**Routes never pass their own end.** A route given as a length (`"route":
+{"length_m": 800}`) and every pickup / drop-off trip follows the road,
+straight on at junctions -- but never drives the same street twice: where
+going straight on would lead back onto a street already driven, the last
+junction before that takes another way. (Town10's outer ring is about 600 m
+around, so the 800 m heavy-traffic route used to lap it: it drove past the
+blue circle and round the block again to reach it.) If no route that long
+exists from the start, the terminal says so and the route is as long as it
+can be (`Route: 640 m instead of 800 m ...`). The self-test checks it
+("no route passes its own end before getting there").
 
 **Pickups**: each next pickup is planned 150-300 m on, and the trip ends at
 the free curb spot nearest that point (within 40 m: not beside parked cars,
