@@ -110,6 +110,12 @@ class OperatorInterface:
         self._map_drag: Optional[Tuple[int, int]] = None           # last mouse position while dragging
         self._press_position = (0, 0)                               # where the mouse button went down
         self._map_scale = 1.0                                       # pixels per metre, as last drawn
+        self._map_content: Optional[Rect] = None                    # the map's drawing area, as last drawn
+        # Pop-up windows can be dragged anywhere in the window (by any part of them that is
+        # not a button): how far each kind was moved from where it opens.
+        self._dialog_offsets: Dict[str, Tuple[int, int]] = {}
+        self._dialog_drag: Optional[Tuple[str, Tuple[int, int]]] = None   # (kind, last mouse position)
+        self._dialog_rects: List[Rect] = []                         # the pop-ups drawn this frame
         self._road_cache: List[List[Tuple[float, float]]] = []
         self.offline = False          # no simulator: black cameras, inactive buttons
         self.resize(screen.get_size())
@@ -155,6 +161,8 @@ class OperatorInterface:
         self.alert_scroll = 0
         self.map_center = None              # first drawn centred on the car
         self._end_map_drag()
+        self._dialog_offsets.clear()        # pop-ups open where they always do
+        self._end_dialog_drag()
         self._camera_cache.clear()
         self._road_cache = session.simulation.road_polylines()
         self.offline = session.simulation.is_offline
@@ -184,6 +192,11 @@ class OperatorInterface:
                         self._end_map_drag()          # (let go outside the window)
                     else:
                         self._pan_map(event.pos)
+                if self._dialog_drag is not None:
+                    if event.buttons and not event.buttons[0]:
+                        self._end_dialog_drag()
+                    else:
+                        self._move_dialog(event.pos)
             if session is None:
                 continue
             if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -201,10 +214,22 @@ class OperatorInterface:
                 held, self._held = self._held, None
                 if held.on_release is not None:
                     held.on_release()
-            if event.type == pygame.MOUSEWHEEL and "alerts" in self.panels:
-                if self.panels["alerts"].collidepoint(pygame.mouse.get_pos()):
-                    self.alert_scroll = max(0, self.alert_scroll - event.y)
+            if event.type == pygame.MOUSEWHEEL and event.y:
+                self._scroll(event.y, session)
         return True
+
+    def _scroll(self, notches: int, session: ScenarioSession) -> None:
+        """The mouse wheel: over the map it zooms (in when rolled forward / up) about the
+        point under the mouse, which stays where it is; over the alerts it scrolls them.
+        Nothing happens under a pop-up window."""
+        position = self._hover
+        if any(rect.collidepoint(position) for rect in self._dialog_rects):
+            return
+        if "alerts" in self.panels and self.panels["alerts"].collidepoint(position):
+            self.alert_scroll = max(0, self.alert_scroll - notches)
+        elif self._map_content is not None and self._map_content.collidepoint(position) and \
+                self._map_drag is None:
+            self._zoom(settings.MAP_WHEEL_ZOOM_STEP ** -notches, session, about=position)
 
     def manual_keys(self) -> Dict[str, bool]:
         pressed = pygame.key.get_pressed()
@@ -225,6 +250,7 @@ class OperatorInterface:
         if session.call_partner and self.open_dialog != "call":
             actions.hang_up(session)      # its window was replaced / closed: the call ends (and is logged)
         self._hotspots = []
+        self._dialog_rects = []
         self.screen.fill(C["background"])
         now = time.monotonic()
         draw_functions = {
@@ -257,6 +283,7 @@ class OperatorInterface:
     def draw_waiting_screen(self, message: str) -> None:
         """Neutral screen between scenarios."""
         self._hotspots = []
+        self._dialog_rects = []
         self.screen.fill(C["background"])
         width, height = self.screen.get_size()
         self._blit_text(message, "title", C["waiting_text"], (width // 2, height // 2), anchor="center")
@@ -456,6 +483,7 @@ class OperatorInterface:
         state = session.shown_state      # delayed like the video
         scale = content.width / self.map_meters_across
         self._map_scale = scale
+        self._map_content = content
         if self.map_center is None:      # a new scenario: start centred on the car (where it is now)
             self.map_center = (session.vehicle_state.x, session.vehicle_state.y)
         center_x, center_y = self.map_center
@@ -548,10 +576,22 @@ class OperatorInterface:
             self._map_drag = None
             _set_cursor("SYSTEM_CURSOR_ARROW")
 
-    def _zoom(self, factor: float, session: ScenarioSession) -> None:
+    def _zoom(self, factor: float, session: ScenarioSession,
+              about: Optional[Tuple[int, int]] = None) -> None:
+        """Zoom the map (factor < 1: in).  With ``about`` (a screen point, the mouse when
+        the wheel is used) the map point there stays under it; otherwise the middle does."""
+        before = self.map_meters_across
         self.map_meters_across = min(settings.MAP_MAX_METERS_ACROSS,
-                                     max(settings.MAP_MIN_METERS_ACROSS, self.map_meters_across * factor))
-        session.log("map_zoom", meters_across=round(self.map_meters_across))
+                                     max(settings.MAP_MIN_METERS_ACROSS, before * factor))
+        content = self._map_content
+        if about is not None and content is not None and self.map_center is not None and \
+                self.map_meters_across != before:
+            dx, dy = about[0] - content.centerx, about[1] - content.centery
+            old_scale, new_scale = content.width / before, content.width / self.map_meters_across
+            point = (self.map_center[0] + dx / old_scale, self.map_center[1] + dy / old_scale)
+            self.map_center = (point[0] - dx / new_scale, point[1] - dy / new_scale)
+        session.log("map_zoom", meters_across=round(self.map_meters_across),
+                    by="wheel" if about is not None else "button")
 
     def _draw_route(self, rect: Rect, session: ScenarioSession) -> None:
         content = self._panel(rect, settings.PANEL_TITLES.get("route"))
@@ -744,7 +784,12 @@ class OperatorInterface:
         box.topright = (anchor.right, anchor.y)
         return box
 
-    def _dialog_frame(self, box: Rect, title: str, on_close: Callable[[], None]) -> Rect:
+    def _dialog_frame(self, box: Rect, title: str, on_close: Callable[[], None], kind: str) -> Rect:
+        """Draw a pop-up window's frame at ``box`` -- moved where the operator dragged this
+        kind of pop-up, and kept inside the window -- and return its content area.  The
+        whole pop-up (except its buttons) can be dragged with the mouse."""
+        self._place_dialog(box, kind)
+        self._dialog_rects.append(box)
         radius = settings.CORNER_RADIUS + 2
         shadow_rect = box.inflate(10, 10).move(0, 4)
         shadow = pygame.Surface(shadow_rect.size, pygame.SRCALPHA)
@@ -756,9 +801,38 @@ class OperatorInterface:
         size = self.fonts["title"].get_height() + 6
         close = Rect(box.right - size - 8, box.y + 8, size, size)
         self._close_button(close, on_close, layer=2)
-        self._hotspots.append(Hotspot(box, lambda: None, layer=1))   # clicks inside do not fall through
+
+        def start_drag() -> None:
+            self._dialog_drag = (kind, self._press_position)
+            _set_cursor("SYSTEM_CURSOR_SIZEALL")
+        # Clicks inside do not fall through; pressing on it (not a button) drags it.
+        self._hotspots.append(Hotspot(box, start_drag, self._end_dialog_drag, layer=1))
         top = box.y + size + 16
         return Rect(box.x + 14, top, box.width - 28, box.bottom - top - 12)
+
+    def _place_dialog(self, box: Rect, kind: str) -> None:
+        """Move ``box`` (where this kind of pop-up opens) by how far it was dragged, keeping
+        all of it on screen."""
+        dx, dy = self._dialog_offsets.get(kind, (0, 0))
+        start = box.topleft
+        box.move_ip(dx, dy)
+        box.clamp_ip(self.screen.get_rect())
+        if (dx, dy) != (0, 0):
+            self._dialog_offsets[kind] = (box.x - start[0], box.y - start[1])   # (not past the edge)
+
+    def _move_dialog(self, position: Tuple[int, int]) -> None:
+        """Dragging a pop-up: it moves with the mouse."""
+        if self._dialog_drag is None:
+            return
+        kind, last = self._dialog_drag
+        dx, dy = self._dialog_offsets.get(kind, (0, 0))
+        self._dialog_offsets[kind] = (dx + position[0] - last[0], dy + position[1] - last[1])
+        self._dialog_drag = (kind, position)
+
+    def _end_dialog_drag(self) -> None:
+        if self._dialog_drag is not None:
+            self._dialog_drag = None
+            _set_cursor("SYSTEM_CURSOR_ARROW")
 
     def _close_button(self, rect: Rect, on_close: Callable[[], None], layer: int = 0) -> None:
         """A standard close button: an X icon that highlights on hover."""
@@ -782,7 +856,7 @@ class OperatorInterface:
             if name == "call" and session.call_partner:
                 actions.hang_up(session)              # closing the call window ends the call
             self.open_dialog = None
-        content = self._dialog_frame(box, dialog.title, close)
+        content = self._dialog_frame(box, dialog.title, close, "dialog")   # (one opened from another: same place)
         y = content.y
         for line in body_lines:
             self._blit_text(line, "normal", C["text"], (content.x, y))
@@ -804,7 +878,7 @@ class OperatorInterface:
 
         def close() -> None:
             self.open_dialog = None
-        content = self._dialog_frame(box, "Detailed status", close)
+        content = self._dialog_frame(box, "Detailed status", close, "detailed_status")
         line = self.fonts["small"].get_height() + 3
         values = session.status_values
         per_column = max(1, (content.height - 4) // line)
@@ -826,7 +900,7 @@ class OperatorInterface:
 
         def close() -> None:
             self.show_notification_list = False
-        content = self._dialog_frame(box, "Notifications", close)
+        content = self._dialog_frame(box, "Notifications", close, "notifications")
         if not session.notifications:
             self._blit_text("No notifications", "normal", C["text_dim"], content.topleft)
             return
@@ -845,7 +919,8 @@ class OperatorInterface:
 
         def close() -> None:
             self.open_notification = None
-        content = self._dialog_frame(box, self._fit_text(notification.title, "title", box.width - 60), close)
+        content = self._dialog_frame(box, self._fit_text(notification.title, "title", box.width - 60), close,
+                                     "notifications")
         y = content.y
         for line in body:
             self._blit_text(line, "normal", C["text"], (content.x, y))

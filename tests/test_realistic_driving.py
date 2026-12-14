@@ -5,6 +5,7 @@ cars, crashing into slower cars, background cars being deleted or driving into
 cones.  Nothing here needs CARLA; tools/carla_selftest.py checks the same in CARLA.
 """
 
+import math
 import types
 
 import pytest
@@ -13,7 +14,7 @@ import fake_carla
 from fake_carla import Agent, EnvObject, Ego, Map, TrafficManager, Vehicle, Waypoint, World, outline_gap
 
 fake = fake_carla.install()
-from autosim import parking  # noqa: E402
+from autosim import parking, settings  # noqa: E402
 from autosim import simulation_carla as sc  # noqa: E402
 from autosim.simulation import DrivingMode  # noqa: E402
 
@@ -838,3 +839,181 @@ def test_pull_over_with_a_car_ahead_in_the_lane_slows_first(fake_carla_module):
     assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
     assert sim._parking is None or not sim._parking.get("entry_mps")
     assert closest > 0.5, closest
+
+
+class WaitingPassenger:
+    """A pedestrian that walks as CARLA's walker controls tell it to."""
+    next_id = 7000
+
+    def __init__(self, x, y):
+        WaitingPassenger.next_id += 1
+        self.id, self.type_id, self.is_alive = WaitingPassenger.next_id, "walker.pedestrian.0001", True
+        self.loc, self.direction, self.speed = fake.Location(x, y), fake.Location(0.0, 0.0), 0.0
+
+    def get_location(self):
+        return self.loc
+
+    def apply_control(self, control):            # carla.WalkerControl(direction, speed[, jump])
+        self.direction, self.speed = control.throttle, control.steer
+
+    def set_location(self, location):
+        self.loc = fake.Location(location.x, location.y)
+
+    def destroy(self):
+        self.is_alive = False
+
+    def step(self, dt):
+        self.loc = fake.Location(self.loc.x + self.direction.x * self.speed * dt,
+                                 self.loc.y + self.direction.y * self.speed * dt)
+
+
+def next_pickup(clock, row):
+    """AV at the curb (trip done), a row of parked cars; the next pickup planned 200 m on."""
+    sim, world, ego = make(clock, av_x=0.0, speed=0.0, parked=row)
+    sim.mode = DrivingMode.ROUTE_COMPLETE
+    sim._passenger_ids = lambda: {trip["walker"].id for trip in (sim.dropoff, sim.pickup) if trip is not None}
+    sidewalk = lambda route_m: (fake.Location(sim.route.waypoints[sim.route.index_at(route_m)].transform.location.x,
+                                              11.0), None)
+    sim._waiting_spot = sidewalk
+    walkers = []
+
+    def spawn():
+        spot, _ = sidewalk(sim.destination_m)
+        walkers.append(WaitingPassenger(spot.x, spot.y))
+        sim.pickup = {"walker": walkers[-1], "boarding": False}
+    sim._spawn_waiting_passenger = spawn
+    assert sc.CarlaSimulation.start_next_trip(sim, 200.0, 300.0)
+    return sim, world, ego, walkers
+
+
+def test_the_passenger_walks_to_the_car_when_their_spot_is_taken(fake_carla_module):
+    """The waiting passenger's spot is taken just before the AV gets there: it stops at the
+    next free spot -- and the passenger walks along the sidewalk to it, so they are there
+    to get in (they used to stay where they waited: the car stood further on, alone)."""
+    clock = fake_carla_module
+    row = [x for x in range(30, 420, 7) if not 194 < x < 206 and not 234 < x < 250]
+    sim, world, ego, walkers = next_pickup(clock, row)
+    waiting = walkers[0]
+    start_x = waiting.loc.x
+    assert 191 < start_x < 212, start_x
+    taken = []
+
+    def step():
+        sim._update_pickup()
+        waiting.step(DT)
+        if not taken and ego.loc.x > start_x - 90.0:         # cars park in the passenger's spot
+            for x in (198.0, 205.0):
+                blocker = Vehicle(world, -3, x, 0.0)
+                blocker.static = True
+                world.actors.append(blocker)
+                taken.append(blocker)
+        return sim.mode == DrivingMode.PICKING_UP
+    run(sim, world, ego, clock, 90.0, until=step)
+    assert taken and sim.mode == DrivingMode.PICKING_UP, (sim.mode, sim.stop_reason)
+    assert ego.loc.x > start_x + 25.0, ("stopped at the next free spot", ego.loc.x)
+    assert waiting.loc.x > start_x + 15.0, ("the passenger is walking over to it", waiting.loc.x, ego.loc.x)
+    run(sim, world, ego, clock, 40.0, until=lambda: (sim._update_pickup(), waiting.step(DT), sim.pickup is None)[-1])
+    assert sim.pickup is None and not waiting.is_alive, "the passenger got in"
+    assert abs(waiting.loc.x - ego.loc.x) < 4.0, ("at the car's door", waiting.loc.x, ego.loc.x)
+    assert sim.state.trip_leg == "destination"
+
+
+def test_a_new_route_while_the_passenger_waits_moves_them_to_its_end(fake_carla_module):
+    """A detour (or the way the AV's lane goes when it cannot get into a turn's lane) ends
+    the trip somewhere else: the waiting passenger waits there now, at a free curb spot."""
+    clock = fake_carla_module
+    row = [x for x in range(30, 600, 7) if not 194 < x < 206 and not 344 < x < 356]
+    sim, world, ego, walkers = next_pickup(clock, row)
+    first = walkers[0]
+    sc.CarlaSimulation._set_route(sim, [Waypoint(-2, x) for x in range(0, 352, 2)])
+    assert not first.is_alive and len(walkers) == 2, "moved to the new end"
+    assert abs(walkers[1].loc.x - sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x) < 2.0
+    assert 344 < walkers[1].loc.x < 356, walkers[1].loc.x
+
+
+class CrossingPedestrian:
+    """A pedestrian walking a straight line at a steady pace (like CARLA's walking AI
+    crossing at a crosswalk -- it does not look out for cars)."""
+    next_id = 7500
+
+    def __init__(self, x, y, vx, vy, start_after=0.0):
+        CrossingPedestrian.next_id += 1
+        self.id, self.type_id, self.is_alive = CrossingPedestrian.next_id, "walker.pedestrian.0002", True
+        self.loc, self.vel, self.wait = fake.Location(x, y), fake.Location(vx, vy), start_after
+
+    def get_location(self):
+        return self.loc
+
+    def get_velocity(self):
+        return self.vel if self.wait <= 0.0 else fake.Location(0.0, 0.0)
+
+    def step(self, dt):
+        if self.wait > 0.0:
+            self.wait -= dt
+            return
+        self.loc = fake.Location(self.loc.x + self.vel.x * dt, self.loc.y + self.vel.y * dt)
+
+
+def clearance(ego, person):
+    """Metres between the pedestrian and the AV's outline (it drives along +x)."""
+    extent = ego.bounding_box.extent
+    return math.hypot(max(0.0, abs(person.loc.x - ego.loc.x) - extent.x),
+                      max(0.0, abs(person.loc.y - ego.loc.y) - extent.y))
+
+
+def drive_past(sim, world, ego, clock, people, seconds):
+    world.actors.extend(people)
+    closest, speeds = 99.0, []
+
+    def step():
+        nonlocal closest
+        for person in people:
+            person.step(DT)
+            closest = min(closest, clearance(ego, person))
+        speeds.append(ego.v)
+        return False
+    run(sim, world, ego, clock, seconds, until=step)
+    return closest, speeds
+
+
+@pytest.mark.parametrize("pace", [1.4, 2.5])         # walking; hurrying / running
+def test_the_av_stops_for_a_pedestrian_stepping_out_in_front(fake_carla_module, pace):
+    """At 25 mph a pedestrian steps off the curb a few car lengths ahead and crosses: the AV
+    foresees it (they will be in its lane when it gets there) and stops short of them --
+    it used to react only once they were in its lane, braking gently, and hit them."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0)
+    lane_y = ego.loc.y
+    meet = 2.4 + 11.0 * (10.5 - lane_y) / pace           # where the car would be when they reach its lane
+    person = CrossingPedestrian(meet, 10.5, 0.0, -pace)   # from the sidewalk (right) across the road
+    closest, speeds = drive_past(sim, world, ego, clock, [person], 20.0)
+    assert closest > 1.5, ("hit / brushed the pedestrian", closest)
+    assert min(speeds) < 3.0, "stopped (or all but) for them"
+    assert ego.loc.x > person.loc.x + 10.0 and speeds[-1] > 5.0, "and drove on once they were across"
+    assert sim.mode == DrivingMode.AUTONOMOUS
+
+
+def test_no_braking_for_pedestrians_who_will_be_across_or_stay_on_the_sidewalk(fake_carla_module):
+    """Someone crossing far ahead (across long before the car gets there) and people
+    walking along the sidewalk, even close to the curb, do not make the AV brake."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0)
+    people = [CrossingPedestrian(140.0, 7.0, 0.0, -1.4),           # crossing, almost across already
+              CrossingPedestrian(60.0, 9.6, 1.3, 0.0),             # along the sidewalk, our way
+              CrossingPedestrian(90.0, 9.6, -1.3, 0.1)]            # coming the other way (drifting a bit)
+    closest, speeds = drive_past(sim, world, ego, clock, people, 14.0)
+    assert min(speeds[20:]) > 10.0, ("braked for nobody in the way", min(speeds[20:]))
+    assert closest > 1.5
+
+
+def test_a_pedestrian_standing_in_the_lane_stops_the_av_then_it_asks(fake_carla_module):
+    """Someone standing in the lane ahead: the AV stops short of them and waits; if they do
+    not move it asks the operator (it does not drive into or around them by itself)."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0)
+    person = CrossingPedestrian(70.0, ego.loc.y + 0.4, 0.0, 0.0)
+    closest, speeds = drive_past(sim, world, ego, clock, [person], 10.0)
+    assert closest > settings.PEDESTRIAN_STOP_SHORT_METERS - 1.0, closest
+    assert ego.v < 0.1 and sim.state.waiting_for == "pedestrian"
+    run(sim, world, ego, clock, settings.AV_BLOCKED_ASK_SECONDS + 2.0)
+    assert sim.mode in (DrivingMode.STOPPING, DrivingMode.HOLDING), sim.mode

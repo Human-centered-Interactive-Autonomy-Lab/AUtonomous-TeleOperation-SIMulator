@@ -194,6 +194,7 @@ class CarlaSimulation(Simulation):
         self.route_end_action = "dropoff"           # what happens where the route ends: "dropoff" / "pickup"
         self.pickup: Optional[Dict[str, Any]] = None    # the next passenger, waiting or getting in
         self.next_trip_length_m = 0.0               # pickup to drop-off, for the trip being started
+        self._curb_trip = False                     # the trip ends at a chosen free curb spot (after the first)
         self.lane_return_at_m: Optional[float] = None
         self.lane_offset = 0                        # lanes right of the route's lane the plan follows (- = left)
         self.lane_target = 0                        # lane the car wants; changed one lane at a time, when safe
@@ -256,7 +257,8 @@ class CarlaSimulation(Simulation):
         self._collisions: List[Tuple[int, str]] = []     # (other actor id, its type)
         self._last_contact: Dict[int, float] = {}
         self._tick_count = 0
-        self._yielding = False                      # waiting for a pedestrian to pass
+        self._yielding: Optional[int] = None        # the pedestrian the AV is braking / waiting for
+        self._yield_logged: Optional[int] = None    # (the last one reported in the console)
         self._road_cache: Dict[str, List[List[Tuple[float, float]]]] = {}
         self._planner_cache: Dict[str, Any] = {}
         self._stop_signs: List[Tuple[Any, float]] = []     # (stop-sign approach zone, its lane's yaw)
@@ -330,7 +332,7 @@ class CarlaSimulation(Simulation):
         self._npc_obstacle_lane_changed = {}
         self.scene_actor_ids = set()
         self.actor_names = {}
-        self._yielding = False
+        self._yielding = None
         self.lane_return_at_m = None
         self.route_finishing = False
         self.curb_after_m = None
@@ -342,6 +344,7 @@ class CarlaSimulation(Simulation):
         self.dropoff = None
         self.route_end_action = "dropoff"
         self.pickup = None
+        self._curb_trip = False
         self.target_speed_mph = target_speed_mph
 
         self._spawn_ego(scene)
@@ -542,8 +545,20 @@ class CarlaSimulation(Simulation):
         elif self.agent.done():        # nothing left to follow
             self._pull_over_at_route_end()
             return self._pull_over_step()
+        crossing = self._pedestrian_conflict()        # every step: people step out quickly
+        if crossing is not None:
+            gap, brake, walker = crossing
+            if self._yield_logged != walker.id:
+                self._yield_logged = walker.id
+                print("[carla] Pedestrian {} {:.0f} m ahead: {}.".format(
+                    "in the road" if gap < 0.5 or self.state.speed_mps < 0.5 else "crossing", max(0.0, gap),
+                    "full stop" if brake >= 1.0 else "slowing to stop short of them"))
+            self._yielding = walker.id
+            self._note_blocked("pedestrian")
+            return carla.VehicleControl(throttle=0.0, brake=brake)
+        self._yielding = None
         if self._tick_count % OBSTACLE_CHECK_EVERY_TICKS == 0:
-            blocking, walker_in_path = self._scan_path()
+            blocking = self._scan_path()
             if blocking is not None and self._is_parked_car(blocking) and self._pass_parked_car(blocking):
                 blocking = None               # a parked car in our lane: pass it in the next lane
             if blocking is not None and blocking.id == self._overtaking and self._pass_from_lane is not None:
@@ -552,10 +567,6 @@ class CarlaSimulation(Simulation):
                 name = self.actor_names.get(blocking.id) or _describe(blocking)
                 self.soft_stop("Obstacle detected ahead: {}".format(name))
                 return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-            self._yielding = walker_in_path
-        if self._yielding:
-            self._note_blocked("pedestrian")
-            return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
         held = self._traffic_rules(cap_kmh=self._pull_over_speed_cap_kmh() if pulling_over else None)
         if held is not None:
             self._blocked_since = None
@@ -661,6 +672,74 @@ class CarlaSimulation(Simulation):
                        for a in our_circles for b in their_circles):
                     return other
         return None
+
+    def _pedestrian_conflict(self) -> Optional[Tuple[float, float, Any]]:
+        """The nearest pedestrian in the AV's path ahead -- or walking into it, who would be
+        there when the car gets there: (metres from the car's front to them, the brake to
+        stop short of them, the pedestrian), or None.
+
+        It used to stop only for a pedestrian already inside its lane, and gently: one
+        stepping off the curb a few car lengths ahead was seen too late and hit.  Now each
+        pedestrian's walk is laid over the route: how far they are from the car's path and
+        how fast they walk across it say when they are in it (the car's width plus room on
+        both sides, over its lane and any lane it is moving to); the car's speed says when
+        it gets there.  If the two overlap (with a margin either way), it brakes -- as hard as
+        stopping short of them takes: someone stepping out close in front gets a full stop,
+        someone further on a gentle slow-down -- and drives on once they are across (or will
+        be across before it gets there)."""
+        if self.route is None or self.ego is None:
+            return None
+        here = self.ego.get_location()
+        speed = self.state.speed_mps
+        extent = self.ego.bounding_box.extent
+        ego_m, ego_lateral, index = self.route.project(here.x, here.y, near_index=self.route_index)
+        lane_width = self.route.waypoints[min(index, len(self.route.waypoints) - 1)].lane_width or 3.5
+        sides = [ego_lateral] + [lane * lane_width + self._agent_offset for lane in (self.lane_offset, self.lane_target)]
+        half = extent.y + settings.PEDESTRIAN_CLEARANCE_METERS
+        low, high = min(sides) - half, max(sides) + half
+        horizon = settings.PEDESTRIAN_LOOKAHEAD_SECONDS
+        margin = settings.PEDESTRIAN_TIME_MARGIN_SECONDS
+        reach = max(settings.OBSTACLE_DETECTION_DISTANCE_METERS, speed * horizon) + extent.x
+        go_speed = max(speed, 3.0)       # standing: may it go? (it would pull away at about this)
+        window = int(reach / ROUTE_STEP_METERS) + 10
+        locations = self.route.locations
+        passengers = self._passenger_ids()
+        nearest = None
+        for walker in self.world.get_actors().filter("walker.pedestrian.*"):
+            if walker.id in passengers:
+                continue
+            try:
+                location, velocity = walker.get_location(), walker.get_velocity()
+            except RuntimeError:
+                continue
+            if location.distance(here) > reach + 15.0:
+                continue
+            walker_m, lateral, at = self.route.project(location.x, location.y, near_index=self.route_index,
+                                                       window=window)
+            gap = walker_m - ego_m - extent.x                  # from the car's front
+            if not -0.5 < gap < reach or not low - 12.0 < lateral < high + 12.0:
+                continue                   # beside / behind the car, far ahead, or on another street
+            (x1, y1), (x2, y2) = locations[at], locations[min(at + 1, len(locations) - 1)]
+            length = math.hypot(x2 - x1, y2 - y1) or 1e-9
+            across = (-velocity.x * (y2 - y1) + velocity.y * (x2 - x1)) / length   # + = to the right
+            inside = _time_inside(lateral, across, low, high)
+            if inside is None or inside[0] - margin > horizon:
+                continue
+            gap = max(0.0, gap)
+            arrive, past = gap / go_speed, (gap + 2.0 * extent.x) / go_speed
+            if walker.id != self._yielding and (inside[0] - margin > past or inside[1] + margin < arrive):
+                continue                   # across before the car gets there / only after it has passed
+            # (Once it yields to someone it waits until they are out of its path: slowing down
+            # makes it later, so "they will be across by then" would let it go again too soon.)
+            if nearest is None or gap < nearest[0]:
+                nearest = (gap, walker)
+        if nearest is None:
+            return None
+        gap, walker = nearest
+        needed = speed ** 2 / (2.0 * max(0.1, gap - settings.PEDESTRIAN_STOP_SHORT_METERS))
+        full = settings.AV_FULL_BRAKE_DECEL_MPS2
+        brake = 1.0 if needed > 0.5 * full else max(0.3, min(1.0, 1.5 * needed / full))
+        return gap, brake, walker
 
     def _lead_vehicle(self, reach: float = 50.0) -> Optional[Tuple[float, float, Any]]:
         """(gap in metres bumper to bumper, its speed along our way, vehicle) for the nearest
@@ -3462,6 +3541,19 @@ class CarlaSimulation(Simulation):
         self.route_index = 0
         self.lane_return_at_m = None
         self._follow_route_lane()
+        if self._curb_trip:
+            # A detour, or the way the car's lane goes when it could not get into a turn's
+            # lane: the trip now ends somewhere else -- at a free curb spot there, and a
+            # passenger waiting for the car waits there too.  (They used to stay where the
+            # old route ended: the car drove to the new end and nobody was there.)
+            self._choose_trip_end()
+            pickup = self.pickup
+            if pickup is not None and not pickup["boarding"] and self.route_end_action == "pickup":
+                self.walker_progress.pop(pickup["walker"].id, None)
+                self.destroy_actor(pickup["walker"])
+                self._spawn_waiting_passenger()
+                print("[carla] The route changed: the passenger now waits where it ends ({:.0f} m ahead).".format(
+                    self.destination_m - self.state.route_traveled_m))
 
     def _free_lane_around(self, waypoints: List[Any], blocker) -> Optional[int]:
         """A lane going our way (left first) in which the stretch past ``blocker`` is clear, or None."""
@@ -3640,6 +3732,7 @@ class CarlaSimulation(Simulation):
         """Leave the curb in AV mode and follow the road for ``length_m`` from here."""
         self._set_trip_route(self._ego_waypoint(), RouteSpec({"length_m": length_m}), self.state.route_traveled_m)
         self.route_index = 0
+        self._curb_trip = True
         self._choose_trip_end()
         self.state.route_length_m = self.destination_m   # the session reads it this frame
         self.lane_return_at_m = None
@@ -3666,7 +3759,14 @@ class CarlaSimulation(Simulation):
         obstacles = self._route_obstacles(planned - window - 40.0, planned + window + 40.0)
         anywhere = {"drive_in": -1e9, "parallel": -1e9}
         earliest = self.state.route_traveled_m + settings.ROUTE_END_PULL_OVER_START_METERS + 20.0
-        for delta in sorted(range(-int(window), int(window) + 1), key=abs):
+        exits = [junction["exit_m"] for junction in self._route_junctions()]
+
+        def cramped(route_m: float) -> bool:
+            """Too soon after an intersection: the car only starts to pull over for the trip's
+            end once past the last one, and needs room to slow down and move over."""
+            before = [m for m in exits if m <= route_m]
+            return bool(before) and route_m - max(before) < settings.TRIP_END_AFTER_INTERSECTION_METERS
+        for delta in sorted(range(-int(window), int(window) + 1), key=lambda d: (cramped(planned + d), abs(d))):
             if planned + delta < earliest or planned + delta > last:
                 continue                     # (not where the route would drive a road a second time)
             if self._spot_plan(planned + delta, car, obstacles, anywhere, 0.0, 0, tried=set()) is not None:
@@ -4728,19 +4828,23 @@ class CarlaSimulation(Simulation):
 
     # --- picking up the next passenger -----------------------------------------
 
-    def _spawn_waiting_passenger(self) -> None:
-        """A pedestrian waiting on the sidewalk beside the curb lane where the trip ends."""
-        self.pickup = None
-        curb_lane, _ = _rightmost_lane(self.route.waypoints[self.route.index_at(self.destination_m)])
+    def _waiting_spot(self, route_m: float) -> Tuple[Any, Any]:
+        """(where a passenger waits for a car stopping at ``route_m``: on the sidewalk beside
+        the curb lane there -- or 1.5 m past that lane's edge --, the curb lane's transform)."""
+        curb_lane, _ = _rightmost_lane(self.route.waypoints[self.route.index_at(route_m)])
         road = curb_lane.transform
-        forward, right = road.get_forward_vector(), road.get_right_vector()
         sidewalk = self.map.get_waypoint(road.location, project_to_road=True, lane_type=carla.LaneType.Sidewalk)
         if sidewalk is not None and \
                 sidewalk.transform.location.distance(road.location) <= settings.PASSENGER_MAX_SIDEWALK_DISTANCE_METERS:
-            spot = sidewalk.transform.location
-        else:
-            side = curb_lane.lane_width / 2.0 + 1.5
-            spot = road.location + carla.Location(right.x * side, right.y * side, 0.0)
+            return sidewalk.transform.location, road
+        right, side = road.get_right_vector(), curb_lane.lane_width / 2.0 + 1.5
+        return road.location + carla.Location(right.x * side, right.y * side, 0.0), road
+
+    def _spawn_waiting_passenger(self) -> None:
+        """A pedestrian waiting on the sidewalk beside the curb lane where the trip ends."""
+        self.pickup = None
+        spot, road = self._waiting_spot(self.destination_m)
+        forward = road.get_forward_vector()
         blueprint = self._passenger_blueprint()
         for back in (0.0, 1.5, 3.0):    # slightly earlier along the road if the spot is taken
             location = spot + carla.Location(-forward.x * back, -forward.y * back, SPAWN_HEIGHT["walker"])
@@ -4762,7 +4866,7 @@ class CarlaSimulation(Simulation):
         if not pickup["boarding"]:
             target = self._beside_rear_door(0.4)
             walk = pickup["walker"].get_location().distance(target)     # longer if the car pulled forward
-            pickup.update(boarding=True, target=target, started=time.monotonic(),
+            pickup.update(boarding=True, target=target, started=time.monotonic(), progress={},
                           timeout=max(settings.PASSENGER_BOARDING_TIMEOUT_SECONDS,
                                       walk / settings.PASSENGER_WALK_SPEED_MPS + 8.0))
             self.walker_progress.pop(pickup["walker"].id, None)
@@ -4772,7 +4876,10 @@ class CarlaSimulation(Simulation):
     def _update_pickup(self) -> None:
         """Walk the boarding passenger to the door; once there (or blocked), they are in the car."""
         pickup = self.pickup
-        if pickup is None or not pickup["boarding"]:
+        if pickup is None:
+            return
+        if not pickup["boarding"]:
+            self._passenger_meets_car(pickup)
             return
         walker = pickup["walker"]
         arrived = self._walk_step(walker, pickup["target"], settings.PASSENGER_WALK_SPEED_MPS,
@@ -4787,6 +4894,29 @@ class CarlaSimulation(Simulation):
         print("[carla] Passenger on board ({}).".format(walker.type_id))
         if self.mode == DrivingMode.PICKING_UP:   # otherwise the operator has taken over; Resume AV continues
             self._start_destination_leg()
+
+    def _passenger_meets_car(self, pickup: Dict[str, Any]) -> None:
+        """The car is heading for a curb spot away from the waiting passenger (theirs was
+        taken, or it could not stop there in time): like a person who sees their ride stop
+        further on, they walk along the sidewalk to beside that spot -- so they are there
+        to get in when it stops, not a block behind it."""
+        park = self._parking
+        walker = pickup["walker"]
+        if self.route_finishing and self.route_end_action == "pickup" and park is not None and \
+                park.get("spot") is not None:
+            spot_m = round(park["spot"]["route_m"], 1)
+            if pickup.get("meet_m") != spot_m:
+                target, _ = self._waiting_spot(spot_m)
+                pickup.update(meet_m=spot_m, progress={},
+                              meet=target if walker.get_location().distance(target) >
+                              settings.PASSENGER_MEETS_CAR_METERS else None)
+                if pickup["meet"] is not None:
+                    print("[carla] The car stops {:.0f} m from the waiting passenger; they walk over to it.".format(
+                        walker.get_location().distance(target)))
+        target = pickup.get("meet")
+        if target is not None and self._walk_step(walker, target, settings.PASSENGER_HURRY_SPEED_MPS,
+                                                   pickup.setdefault("progress", {})):
+            pickup["meet"] = None
 
     def _start_destination_leg(self) -> None:
         self.route_end_action = "dropoff"
@@ -5532,16 +5662,11 @@ class CarlaSimulation(Simulation):
                 found.append(actor)
         return found
 
-    def _scan_path(self) -> Tuple[Optional[Any], bool]:
-        """(first prop/vehicle blocking the lane or None, pedestrian in the path?)"""
+    def _scan_path(self) -> Optional[Any]:
+        """The first prop / vehicle blocking the lane ahead, or None.  (Pedestrians: see
+        _pedestrian_conflict, every step.)"""
         reach = settings.OBSTACLE_DETECTION_DISTANCE_METERS + self.state.speed_mps * 1.2
-        blocking, walker = None, False
-        for actor in self._actors_in_path(reach):
-            if actor.type_id.startswith("walker."):
-                walker = True
-            elif blocking is None:
-                blocking = actor
-        return blocking, walker
+        return next(iter(self._actors_in_path(reach, walkers=False)), None)
 
 
 # =============================================================================
@@ -5579,6 +5704,17 @@ def _lanes_over(waypoint, lanes: int, driving_only: bool = False):
             return None
         current = neighbour
     return current
+
+
+def _time_inside(lateral: float, across: float, low: float, high: float) -> Optional[Tuple[float, float]]:
+    """Something ``lateral`` metres right of a path, moving ``across`` m/s to the right:
+    (from, until) -- seconds from now -- it is between ``low`` and ``high`` metres right of
+    it, or None if it never is.  Standing (or walking along it): always or never."""
+    if abs(across) < 0.3:
+        return (0.0, float("inf")) if low <= lateral <= high else None
+    if across > 0.0:
+        return None if lateral > high else (max(0.0, (low - lateral) / across), (high - lateral) / across)
+    return None if lateral < low else (max(0.0, (lateral - high) / -across), (lateral - low) / -across)
 
 
 def _rightmost_lane(waypoint):

@@ -10,7 +10,10 @@ and measures what matters for realism:
   * lane changes: how many, and any in or right next to intersections,
   * turns: whether the car came out of each turn in the matching lane (right lane ->
     right lane, left lane -> left lane),
-  * pickups: how far from the waiting passenger the AV stopped,
+  * pickups: how far from the waiting passenger the AV stopped, and whether the passenger
+    got to its door to get in (they walk over when it stops further on),
+  * pedestrians: how often the AV braked for one crossing / in the road, and how close
+    any came to the moving AV,
   * routes: whether any route passes its own end (the map's circle) and comes back to
     it later (e.g. by going round a block),
   * background cars that disappeared (CARLA deleting them), and any that vanished or
@@ -105,6 +108,10 @@ def main() -> int:
     av_waits = {}                    # waiting_for -> longest (s)
     av_wait_since = None
     pickups = []                     # metres from the waiting passenger where the AV stopped for them
+    boarded_at = []                  # metres from the AV the passenger was when they got in
+    boarding_gap = None
+    yields, yielding_to = 0, None    # the AV braking for a pedestrian (crossing / in the road)
+    closest_pedestrian = 99.0        # metres from the moving AV's outline
     routes = {}                      # each trip's end (rounded map point) -> does its route pass it first?
     last_mode = None
     route_m_at = []
@@ -203,6 +210,26 @@ def main() -> int:
             pickup = getattr(sim, "pickup", None)
             if pickup is not None:
                 pickups.append(pickup["walker"].get_location().distance(sim.ego.get_location()))
+        pickup = getattr(sim, "pickup", None)
+        if pickup is not None and pickup.get("boarding"):
+            try:
+                boarding_gap = pickup["walker"].get_location().distance(sim.ego.get_location())
+            except RuntimeError:
+                pass
+        elif pickup is None and boarding_gap is not None:
+            boarded_at.append(boarding_gap)            # (they got in: where they were last)
+            boarding_gap = None
+        # Pedestrians: braking for them, and how close any comes to the moving AV.
+        if sim._yielding is not None and sim._yielding != yielding_to:
+            yields += 1
+        yielding_to = sim._yielding
+        if state.speed_mph > 2.0:
+            ego_transform = sim.ego.get_transform()
+            passengers = sim._passenger_ids()
+            for walker in world.get_actors().filter("walker.pedestrian.*"):
+                if walker.id not in passengers:
+                    closest_pedestrian = min(closest_pedestrian, _point_gap(
+                        ego_transform, sim.ego.bounding_box.extent, walker.get_location()))
         last_mode = sim.mode
         if sim.mode == DrivingMode.ROUTE_COMPLETE:
             sim.start_next_trip(150.0, 400.0)
@@ -278,9 +305,12 @@ def main() -> int:
             side = "left" if change < 0 else "right"
             say("   {:.0f}s {} turn: from lane {} into lane {} (lane 1 = the {}most)".format(
                 seconds, side, before + 1, after + 1, side))
-    say("Pickups: {}, stopped by the passenger (within 8 m): {}{}".format(
-        len(pickups), sum(1 for m in pickups if m <= 8.0),
-        "  (" + ", ".join("{:.0f} m".format(m) for m in pickups) + ")" if pickups else ""))
+    say("Pickups: {}, stopped by the waiting passenger (within 8 m): {}{}; passengers who got to the door: "
+        "{} of {}".format(len(pickups), sum(1 for m in pickups if m <= 8.0),
+                          "  (" + ", ".join("{:.0f} m".format(m) for m in pickups) + ")" if pickups else "",
+                          sum(1 for m in boarded_at if m <= 3.0), len(boarded_at)))
+    say("Pedestrians: the AV braked for one crossing / in the road {} times; closest to the moving AV "
+        "{:.1f} m".format(yields, closest_pedestrian))
     say("Routes: {}, passing their own end before getting there: {}".format(
         len(routes), sum(1 for passes in routes.values() if passes)))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
@@ -316,7 +346,8 @@ def main() -> int:
         ("turns end in the matching lane (right lane -> right lane)", all(t[4] for t in turns)),
         ("pull-overs stop within 100 m of pressing Pull Over",
          all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
-        ("the AV stops by the waiting passenger (within 8 m)", all(m <= 8.0 for m in pickups)),
+        ("every passenger gets to the AV's door to get in (within 3 m)", all(m <= 3.0 for m in boarded_at)),
+        ("no pedestrian hit", not any("walker" in entry or "pedestrian" in entry for entry in collision_log)),
         ("no route passes its own end before getting there", not any(routes.values())),
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
@@ -340,6 +371,14 @@ def _passes_its_end(route, destination_m: float) -> bool:
     return any(route.cumulative[index] < destination_m - 40.0 and
                math.hypot(route.locations[index][0] - end_x, route.locations[index][1] - end_y) < 8.0
                for index in range(end_index))
+
+
+def _point_gap(transform, extent, point) -> float:
+    """Metres from a car's outline (its bounding box) to a point (a pedestrian)."""
+    h = math.radians(transform.rotation.yaw)
+    dx, dy = point.x - transform.location.x, point.y - transform.location.y
+    along, across = dx * math.cos(h) + dy * math.sin(h), -dx * math.sin(h) + dy * math.cos(h)
+    return math.hypot(max(0.0, abs(along) - extent.x), max(0.0, abs(across) - extent.y))
 
 
 def _outline_gap(a, a_extent, b, b_extent) -> float:
