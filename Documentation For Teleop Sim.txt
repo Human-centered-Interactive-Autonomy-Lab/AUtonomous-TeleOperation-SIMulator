@@ -951,25 +951,37 @@ Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
 Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
 Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged); 3 computers,
        2 of them share one external drive
-Pull requests: #44 (pull over + lanes) - to merge; #45 (background
-               traffic, merged first) is included in #44
+Pull requests: #44 to #47, all merged into main (#45 went in with #44);
+               #48 (normal background traffic + quicker Pull Over) -
+               still open: merge it next
 ==========================================================================
 
 SUMMARY
 -------
-Problem seen in CARLA: when I pressed Pull Over, the car drove past the
-parked cars, finished the turn, and then stopped in the middle of the
-street. While doing that it moved to another lane for no reason.
-Goal today: pull over safely at the nearest free spot, at the far right
-curb (about 1 ft away, like a real driver), even into one empty space
-between parked cars; never stand in the street; stay in its lane.
-- Pull over rewritten: it finds the nearest free curb spot it can still
-  reach safely, drives there in its lane, and steers in by itself (pulls
-  in, or backs into a single space = parallel parking).
-- Lanes: stays in the lane it is in (also through turns); changes only
-  when it has to; never in or next to an intersection.
-- 100 automated tests now, with #45's background-traffic tests (was 76).
-NOTE: tested in the fake CARLA only; still needs a check in real CARLA.
+Goal today: pull over safely and quickly at the nearest free curb spot
+(about 1 ft from the curb, like a real driver, even into one empty space
+between parked cars), never stand in the street, stay in my lane, pick up
+passengers right where they wait, and keep the background traffic normal.
+Four rounds of: test in CARLA (heavy traffic, Town10) -> fix -> merge.
+
+Round 1 -> #44: Pull Over drove past the parked cars, finished the turn
+           and stopped in the middle of the street; the car also moved
+           to another lane for no reason.
+Round 2 -> #46: at one intersection, every time, a right turn from the
+           RIGHT lane ended in the LEFT lane; Pull Over did not take the
+           next free space and pulled over much later.
+Round 3 -> #47: Pull Over in traffic still too slow (a clearly free spot
+           on the right was not taken); the route to the next passenger
+           went past them and was much too long.
+           (Turns were fine after #46.)
+Round 4 -> #48: background cars crashed "randomly"; one crashed car and a
+           pile-up behind it that never cleared; Pull Over still slow
+           with a free spot right beside the car.
+
+- Automated tests: 76 -> 135 (100 after #44/#45, 111 after #46, 121
+  after #47, 135 with #48).
+NOTE: tested in the fake CARLA only; CARLA results came from my runs.
+#48 has not been run in CARLA yet.
 
 
 --------------------------------------------------------------------------
@@ -988,36 +1000,80 @@ NOTE: tested in the fake CARLA only; still needs a check in real CARLA.
 
 
 --------------------------------------------------------------------------
-2. PULL OVER - HOW IT WORKS NOW  (#44)
+2. PULL OVER  (#44, #46, #47, #48)
 --------------------------------------------------------------------------
-Before: the car steered toward the curb about 18 m ahead. If that spot was
-taken it crept on, and after an intersection it crossed it first. Result:
-late pull-overs, standing in the street.
-Now:
-- On Pull Over it looks along the route (up to 150 m, again every 0.5 s)
-  for the NEAREST place at the right-hand curb where it fits and that it
-  can still reach at its speed:
+Start of the day: the car steered toward the curb about 18 m ahead. If
+that spot was taken it crept on, and after an intersection it crossed it
+first. Result: late pull-overs, standing in the street.
+
+Causes found during the day:
+- #44: the old design (above) - rewritten.
+- #46: it added the braking distance AND the lane-change distance (~33 m
+  at 20 mph), so a space 20-30 m ahead counted as "too close" and stayed
+  too close as the car rolled on (a driver brakes while moving over). The
+  search started past that point, so a space right ahead was never even
+  looked at. CARLA's driving agent brakes gently (at most 0.3), so the
+  car came to the spot too fast and dropped it. Any place within 25 m
+  after a turn counted as "on a bend".
+- #47: a background car waiting for a moment in my lane (queue, light)
+  counted as a standing obstacle, so every spot past it was rejected.
+  From the left lane, with traffic in the curb lane, the lane change
+  waited for a gap that never came: it drove along beside the queue at
+  12 mph for 80 to 300+ m. Pulling in, it braked again and again for the
+  curb and crept the last metres for 5-10 s. A car passing in the lane
+  beside it stopped it half-way in (back end still in the lane).
+- #48: even with a free spot found it first slowed to search speed
+  (12 mph cap), then turned in with a tight S-curve. With the curb right
+  beside the lane it drove straight ~2 s before turning in.
+
+How it works now:
+- Curb scan: right away on Pull Over and again every 0.5 s, up to 150 m
+  along the route, for the NEAREST place at the right-hand curb where it
+  fits and that it can still reach at its speed:
     * not in or within ~10 m before / 6 m after an intersection,
     * not on a bend,
-    * not taken by a parked car, obstacle or person,
-    * not past cars queued in its lane (it would never get there).
-- Until it gets there it drives normally in its lane (right blinker on),
-  moves into the curb lane only where that is allowed, and never stops in
-  the street to wait for a spot.
-- Long free stretch: it steers in (smooth S-curve) and stops about 1 ft
-  (0.2-0.3 m) from the curb, straight.
+    * not taken by a parked car, obstacle or person.
+  Background traffic waiting in a queue or at a light is NOT an obstacle:
+  it drives on, so the AV takes the free spot past it and waits behind it
+  like any driver. The scan is printed, e.g.
+    Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car
+    / obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)
+- Getting there: it brakes (up to ~3 m/s^2) while it moves over, and only
+  as much as it needs to reach the spot (no 12 mph cap any more, #48). It
+  brakes itself when the agent is too slow to, and keeps a chosen spot
+  while it can still make it braking firmly (4.5 m/s^2). Until then it
+  drives in its lane with the right blinker on and never stops in the
+  street to wait for a spot.
+- Curb lane full of traffic: it picks a gap there (preferably just
+  behind), eases off to that lane's speed and merges in behind a car:
+    Moving over for the curb: waiting for a gap in the lane to the right
+    (a2 in the way), at 5.4 m/s; the spot moves on with the car.
+- Long free stretch: one smooth S-curve, stops about 1 ft (0.2-0.3 m)
+  from the curb, straight, in about 5 s. A car passing beside it does not
+  stop it half-way in. Already in the curb lane with the curb right
+  there (#48): it starts moving over AT ONCE, while braking, in a flatter
+  S-curve (sideways at most 1.5 m/s^2). If a car ahead in the lane is
+  close to the curb, it slows down first.
 - ONE empty space between parked cars (7.5 m or more = about 1.6 car
-  lengths): it stops beside the car in front and BACKS IN (two steering
-  arcs, like a driver), then straightens up. Before backing in it waits if
-  a car is coming up behind. Smaller spaces are skipped.
-- If the spot gets taken on the way: it goes on to the next one.
-- At the end of the route: same, at the nearest spot in the last 30 m.
-- No spot in reach: it keeps driving in its lane and looking ("No free
-  curb spot within 150 m yet; driving on in this lane and looking.").
+  lengths): it stops beside the car in front and BACKS IN (parallel
+  parking), waiting first if a car is coming up behind. Smaller spaces
+  are skipped.
+- Spot taken on the way: it goes on to the next one. No spot in reach: it
+  keeps driving in its lane and looking.
 - Resume: it pulls back out (backs up first if the space is tight) when
-  traffic leaves a gap. No room to get out: "Too tight to pull out of
-  the parking spot: use Manual Control".
+  traffic leaves a gap. No room: "Too tight to pull out of the parking
+  spot: use Manual Control".
+- Fake world, before -> after:
+    20 mph, space just ahead: missed spaces 15-30 m ahead and drove
+      ~240 m on -> takes a space ~10 m ahead from the curb lane, ~15 m
+      ahead from the next lane (#46)
+    curb lane full of traffic, Pull Over from the left lane: 80-320 m
+      -> 40-80 m (#47)
+    pulling in: 10+ s crawl -> ~5 s (#47)
+    25 mph, curb right beside the lane: ~2 s straight, then 5+ s ->
+      moves over after 0.3 s, stopped 24 m on after 4.3 s (#48)
 - Console lines to look for:
+    "Curb scan (...)"
     "Free curb spot 35 m ahead: parallel parking into the space ..."
     "Pulling in to the curb; road here (to the right): ..."  or
     "Stopping beside the space to back into it; road here ..."
@@ -1028,203 +1084,198 @@ Now:
 
 
 --------------------------------------------------------------------------
-3. LANES  (#44)
+3. PICKUPS AND THE END OF THE ROUTE  (#47)
 --------------------------------------------------------------------------
-Before: KEEP_RIGHT = True, so it always went back to the rightmost lane
-(the "random" lane changes), also right after passing.
-Now the AV stays in the lane it is in, through turns too (right lane
-stays right, left lane stays left). It changes lanes only:
-- to get around something blocking its lane (blocked in the left lane ->
-  goes right, and the other way round), and then stays in the new lane;
-- when the turn ahead cannot be made from its lane;
-- to reach the curb lane for the chosen pull-over spot.
-Never in or within 15 m of an intersection. KEEP_RIGHT = True in
-autosim/settings.py brings the old behaviour back.
+Cause: the passenger was put where the 150-300 m route happened to end
+(often beside parked cars). The car looked for a spot only FORWARD from
+30 m before them, so it stopped past them, and the curb search made the
+route ~190 m longer - which the map drew as the route, with the
+destination circle at its end.
+Now:
+- Each new trip (pickup and drop-off) ends at the free curb spot nearest
+  the planned end (within 40 m: not beside parked cars, in an
+  intersection or on a curve). The passenger waits on the sidewalk there.
+- At the route end the AV takes the free spot nearest the destination
+  (before or after), and starts pulling over early enough for its speed.
+- The map line and circle, the trip length and the Route panel go to the
+  destination, not to the road searched beyond it.
+- Fake world: stopped 0-40 m from the passenger -> within 1 m.
 
 
 --------------------------------------------------------------------------
-4. SETTINGS (autosim/settings.py)
+4. LANES AND TURNS  (#44, #46)
+--------------------------------------------------------------------------
+- Random lane changes (#44): KEEP_RIGHT was True, so the car always went
+  back to the rightmost lane, also right after passing. Now it stays in
+  the lane it is in and changes lanes only:
+    * to get around something blocking its lane (then it stays there),
+    * when the turn ahead cannot be made from its lane,
+    * to reach the curb lane for the chosen pull-over spot.
+  Never in, within 15 m before, or within 10 m after an intersection.
+  KEEP_RIGHT = True in autosim/settings.py brings the old behaviour back.
+- Right turn into the left lane (#46): where a lane can go more than one
+  way, the route took "the way that bends least in the first 2 m". At
+  some Town10 intersections the right lane may turn right into EITHER
+  lane, and the wide turn into the far (left) lane bends less at first.
+  Same for left turns (into the right lane). The self-test could not see
+  it: it measured lanes against the route, which was in the wrong lane.
+  Now: right lane -> right lane, left lane -> left lane, also when the
+  car is not in the route's lane or a planned route jumps lanes.
+  Checked in CARLA after #46: seemed fine.
+
+
+--------------------------------------------------------------------------
+5. BACKGROUND TRAFFIC  (#45, #48)
+--------------------------------------------------------------------------
+#45 (merged together with #44), causes found in CARLA's Traffic Manager
+source:
+- "Despawning": AUTOSIM itself moved any car standing still for 60 s once
+  it was 120 m from the AV (still in camera view on a straight road), and
+  queued cars counted as stuck.
+- Gridlock: a car facing a scene obstacle was stopped until it could
+  change lanes - which never happens on a road with one lane each way.
+  Cones at the curb stopped cars too.
+- Lane hopping: queued "stuck" cars were told to change lanes after 20 s.
+- Cross traffic was held for the AV's turn while the AV was only queued.
+Fixes (#45):
+- Why a car stands still is classified (red light, queue, the AV's turn,
+  cross traffic, AV, obstacle, deadlock, none). Waiting cars are left
+  alone; real stalls are re-planned, then offered a free lane, and moved
+  only when out of the cameras' sight (120 m with a building in between,
+  or 250 m), to a spot out of sight.
+- Obstacles: room in the lane -> it steers past; a free lane -> lane
+  change; otherwise it waits, then goes around through the next lane
+  (oncoming too) once that is clear, one car at a time.
+
+#48 (round 4: crashes and a pile-up), causes found in CARLA 0.9.15's
+source and docs:
+- AUTOSIM ran CARLA free-running (asynchronous). CARLA's docs say the
+  Traffic Manager is made for synchronous mode and that asynchronous mode
+  "can lead to unexpected and undesirable results": the Traffic Manager
+  looks at each frame once and its brake commands arrive late, so its
+  cars brake late and bump into each other, more so at a low frame rate.
+- Pedestrians stood frozen: CARLA moves pedestrians only while the
+  client steps the world. AUTOSIM never did that during a scenario, so
+  the 40 pedestrians stood still, some on crosswalks, where a car waits
+  for them forever.
+- The pile-up: the cars behind a crashed car counted as "waiting in a
+  queue", and queued cars are never helped. The crashed car itself was
+  only moved when the cameras could not see it.
+- Cars added or moved out of sight could appear right in front of a car
+  coming up.
+Fixes (#48):
+- Lock-step: during a scenario AUTOSIM steps CARLA once per frame (world
+  and Traffic Manager together), like CARLA's own generate_traffic.py.
+  The step follows the measured frame rate, so it still runs in real
+  time; under 10 fps it runs in slow motion and the terminal says so.
+  Between scenarios and at exit CARLA runs freely again. Terminal:
+  "[carla] Lock-step mode: ...". CARLA_SYNCHRONOUS_MODE = False in
+  autosim/settings.py brings back the old mode. If AUTOSIM is killed,
+  CARLA may look frozen: start AUTOSIM (or the scene editor) again, or
+  restart CarlaUE4.
+- Pedestrians walk; a knocked-down pedestrian is replaced out of sight.
+- A car stuck for good (no visible reason for 20 s, or 8 s after a
+  collision): the cars behind it go around it one at a time. Two cars
+  tangled together may drive through each other for up to 8 s to get
+  apart - never through the AV, never with a pedestrian in front.
+- Waiting for a pedestrian counts as a normal reason to stand.
+- Every collision between background cars is printed once, e.g.
+    Background traffic: a car collided with a car 85 m from the AV
+- Cars are added / moved only where no traffic is within 30 m.
+
+
+--------------------------------------------------------------------------
+6. CONSOLE LOG  (#47)
+--------------------------------------------------------------------------
+Everything the terminal prints is also saved to
+logs/console_<date>_<time>.txt (newest 30 kept; SAVE_CONSOLE_LOG = False
+turns it off). When the AV does something odd, send that file.
+
+
+--------------------------------------------------------------------------
+7. SETTINGS (autosim/settings.py), changes today
 --------------------------------------------------------------------------
 Changed: KEEP_RIGHT True -> False; CURB_SPOT_SEARCH_METERS 60 -> 150;
-         FOLLOW_PASS_GAP_METERS 6 -> 8 (more room to go around).
-New:     CURB_SPOT_MAX_BEND_DEG 10, PARALLEL_PARKING True,
+         CURB_SEARCH_SPEED_MPH 15 -> 12; FOLLOW_PASS_GAP_METERS 6 -> 8.
+New, pull over:
+         CURB_SPOT_MAX_BEND_DEG 10, PARALLEL_PARKING True,
          PARK_MAX_WHEEL_ANGLE_DEG 35, PARKING_MAX_SECONDS 45,
-         PARKING_MAX_MOVES 8, PULL_OVER_DECEL_MPS2 2.5,
-         PULL_OVER_FOLLOW_GAP_METERS 10, ROUTE_END_SPOT_WINDOW_METERS 30.
+         PARKING_MAX_MOVES 8, PULL_OVER_DECEL_MPS2 3.0 (2.5 in #44),
+         PULL_OVER_FIRM_DECEL_MPS2 4.5, PULL_IN_SPEED_MPH 10,
+         PULL_OVER_FOLLOW_GAP_METERS 10, ROUTE_END_SPOT_WINDOW_METERS 30,
+         TRIP_END_SPOT_WINDOW_METERS 40.
+New, lanes:
+         LANE_CHANGE_CLEAR_AFTER_INTERSECTION_METERS 10.
+New, background traffic (#45):
+         NPC_OUT_OF_SIGHT_METERS 250, NPC_GO_AROUND_OBSTACLES True,
+         NPC_OBSTACLE_CLEARANCE_METERS 0.5, NPC_GO_AROUND_SPEED_KMH 15,
+         NPC_GO_AROUND_WAIT_SECONDS 3, NPC_GO_AROUND_CLEAR_METERS 60.
+New, console log (#47):
+         SAVE_CONSOLE_LOG True, CONSOLE_LOG_FOLDER "logs",
+         CONSOLE_LOG_KEEP 30.
+New in #48 (once merged):
+         CARLA_SYNCHRONOUS_MODE True, CARLA_STEP_MIN_SECONDS 1/30,
+         CARLA_STEP_MAX_SECONDS 0.1, NPC_GO_AROUND_STUCK_CARS True,
+         NPC_COLLISION_SENSORS True, NPC_SPAWN_CLEAR_METERS 30,
+         PULL_IN_LATERAL_ACCEL_MPS2 1.5.
 Removed: CURB_SPOT_CHECK_AHEAD_METERS, CURB_SPOT_ENTRY_METERS,
          CURB_APPROACH_METERS, CURB_SPOT_GIVE_UP_METERS,
          PULL_OVER_DISTANCE_METERS, PULL_OVER_MIN_DISTANCE_METERS.
 
 
 --------------------------------------------------------------------------
-5. TESTS AND SELF-TEST
+8. TESTS AND SELF-TEST
 --------------------------------------------------------------------------
-- Fake CARLA now moves the car with real steering / throttle / reverse
-  (bicycle model), so parking is actually driven in the tests.
-- New tests: stays in its lane; stays in the new lane after going around
-  a stopped car; squeezes into a single space (7.5 to 11 m, from either
-  lane); drives into a free stretch without stopping in the street; never
-  parks at an intersection; spot taken -> next one; pulls back out of a
-  tight spot; route end stops at the curb.
-- tools/carla_selftest.py now also reports, per pull-over: parallel
-  parked or pulled in, distance to the curb (m and ft), how straight,
-  closest moving / parked car, seconds standing in the street; and the
-  number of lane changes.
+- The fake CARLA now moves the car with real steering / throttle /
+  reverse (bicycle model) and slows like CARLA's agent, so parking is
+  actually driven in the tests. With #48 it also runs in lock-step.
+- New tests: staying in the lane; parking in a single space (7.5-11 m,
+  from either lane); free stretch without stopping in the street; never
+  at an intersection; spot taken -> next one; pulling back out of a
+  tight spot; turns with two ways through; the space just ahead; a car
+  waiting in the lane; dense traffic; smooth pull-in; pickup at a free
+  spot; background traffic (#45); with #48: going around a stuck car,
+  untangling, collision reports, safe spawns, lock-step, pedestrians,
+  quick pull-over from speed.
+- tools/carla_selftest.py now also reports:
+    * per pull-over: parallel parked or pulled in, distance to the curb
+      (m and ft), how straight, closest moving / parked car, seconds
+      standing in the street, metres from Pull Over to the stop
+      (check: <= 100 m);
+    * per pickup: how far from the waiting passenger it stopped
+      (check: <= 8 m);
+    * lane changes, and whether every turn ended in the matching lane;
+    * background cars that vanished or jumped in sight, and why cars
+      stood still for over a minute (#45);
+    * with #48: collisions between background cars (check: at most one
+      per 10 minutes) and whether CARLA ran in lock-step.
+
+STILL REPORTED AT END OF DAY: background cars crashing / piling up, and
+Pull Over slow next to a free spot -> fixed in #48, not yet merged or
+checked in CARLA.
 
 
 --------------------------------------------------------------------------
 TODO / NEXT TIME
 --------------------------------------------------------------------------
-[ ] Merge #44 on GitHub, then git pull on each computer.
+[ ] Merge #48 on GitHub, then git pull on each computer.
 [ ] Restart CarlaUE4 before testing.
-[ ] Pull Over next to a row of parked cars with one gap: does it back in?
-    Copy the console lines ("Free curb spot ...", "Pulling in to the
-    curb ..." / "Stopping beside the space ...", "Pulled over X m ...",
-    any "Cannot get into ...").
-[ ] Is it really about 1 ft from the curb in the camera view?
-[ ] Turns in the right / left lane: does it stay in that lane?
-[ ] Any crash: copy the "COLLISION: ..." line (+ screenshot).
-[ ] Run python tools/carla_selftest.py and send selftest_report.txt.
+[ ] Start of a scenario: the terminal should say "[carla] Lock-step
+    mode: ..." - note the frame rate it reports.
+[ ] Watch the traffic for 5-10 minutes: do pedestrians walk? Any
+    "Background traffic: a car collided ..." lines? Any pile-up?
+[ ] If anything looks worse (frozen, very slow): set
+    CARLA_SYNCHRONOUS_MODE = False in autosim/settings.py and tell Claude.
+[ ] Pull Over in the curb lane with the curb free: does it move over at
+    once?
+[ ] Pull Over in heavy traffic from both lanes: does it get in quickly?
+[ ] Next to a row of parked cars with one gap: does it back in? Is it
+    about 1 ft from the curb in the camera view?
+[ ] A few pickups: does it stop right by the waiting person? Does the
+    map route end at them?
+[ ] Any crash of the AV: copy the "COLLISION: ..." line (+ screenshot).
+[ ] python tools/carla_selftest.py -> send selftest_report.txt and the
+    newest logs/console_*.txt.
 [ ] Open from before: reroute check (police_blockage); README Python
     note; better "NOT CONNECTED" message.
-==========================================================================
-
-
-==========================================================================
-AUTOSIM WORK LOG - 2026-12-12 (part 2: after testing #44 in CARLA)
-Pull requests: #46 (turn lanes + quick pull-over) - to merge
-==========================================================================
-
-WHAT I SAW IN CARLA (heavy traffic, Town10)
--------------------------------------------
-1. At one intersection, every time: a right turn from the RIGHT lane ended
-   in the LEFT lane.
-2. Pull Over next to parked cars: it did not take the next free space; it
-   drove on, through the next light, and pulled over much later.
-
-CAUSES FOUND
-------------
-1. Turns: the route follows the road and, where a lane can go more than
-   one way, took "the way that bends least in the first 2 m". At some
-   Town10 intersections the right lane may turn right into EITHER lane of
-   the new road; the wide turn into the far (left) lane bends less at
-   first, so the route always went into the left lane there. Same for left
-   turns (into the right lane). The self-test could not see it: it measured
-   lanes relative to the route, and the route itself was in the wrong lane.
-2. Pull Over:
-   - It added the braking distance AND the lane-change distance (~33 m at
-     20 mph), so a space 20-30 m ahead counted as "too close" - and stayed
-     too close as the car rolled on. A driver brakes while moving over.
-   - The search started a few metres past that point, so a space right
-     ahead was never even looked at.
-   - CARLA's driving agent slows down gently (brake at most 0.3): the car
-     came to the spot faster than planned, and the spot was dropped.
-   - Any place within 25 m after a turn counted as "on a bend".
-
-FIXES  (#46)
--------------
-- Turns keep the lane: right lane -> right lane, left lane -> left lane
-  (also when the car is not in the route's lane, and when a planned route
-  jumps lanes: the car stays in its lane and only moves over, safely, when
-  a turn ahead really needs it). No lane change until 10 m after an
-  intersection (unless a turn just ahead needs it).
-- Pull Over scans the curb right away and every 0.5 s, and prints it:
-    Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car
-    / obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)
-  Brakes (up to ~3 m/s^2) while moving over; brakes itself when the agent
-  is too slow to; keeps a chosen spot while it can still make it braking
-  firmly (4.5 m/s^2); steers into a free stretch at up to 10 mph.
-- In the fake: at 20 mph it now takes a space ~10 m ahead from the curb
-  lane, ~15 m ahead from the next lane (before: missed spaces 15-30 m
-  ahead from the left lane and drove ~240 m on).
-- Settings: PULL_OVER_DECEL_MPS2 2.5 -> 3.0, CURB_SEARCH_SPEED_MPH 15 -> 12;
-  new PULL_OVER_FIRM_DECEL_MPS2 4.5, PULL_IN_SPEED_MPH 10,
-  LANE_CHANGE_CLEAR_AFTER_INTERSECTION_METERS 10.
-- Self-test: checks every turn ends in the matching lane.
-- Tests: 111 (fake CARLA now slows like BasicAgent; new T-intersection
-  test with two ways through; "takes the space just ahead" tests).
-
-TODO / NEXT TIME
-----------------
-[ ] Merge #46, git pull, restart CarlaUE4.
-[ ] Same intersection again: right lane -> right lane now?
-[ ] Pull Over next to parked cars: copy the "Curb scan ..." line(s) and
-    any "Cannot use the curb spot ..." / "Not lined up ..." lines.
-[ ] python tools/carla_selftest.py -> send selftest_report.txt
-    (new line "Turns: N, into the matching lane: N").
-==========================================================================
-
-
-==========================================================================
-AUTOSIM WORK LOG - 2026-12-12 (part 3: after testing #46 in CARLA)
-Pull requests: #47 (pull over at once in traffic + pickup at the passenger) - to merge
-==========================================================================
-
-WHAT I SAW IN CARLA (heavy traffic, Town10)
--------------------------------------------
-1. Pull Over still too slow: it did not take a free spot on the right that
-   was clearly there.
-2. Going to pick up the next passenger, the route went past the
-   destination and was much longer than it should be.
-(Turns seemed fine after #46.)
-
-CAUSES FOUND  (reproduced in the fake world with traffic)
----------------------------------------------------------
-1. Pull Over in traffic:
-   - A background car waiting for a moment in our lane (queue, light)
-     counted as a standing obstacle: every spot past it was rejected
-     ("past a queue in the lane"), so the AV drove on.
-   - From the left lane with traffic in the curb lane, the lane change
-     waited for a gap that never came: the AV drove along beside the
-     queue at search speed (12 mph). With the curb lane at 3-8 m/s and
-     cars 18-30 m apart it drove 80 to 300+ m before pulling over.
-   - Pulling in, it braked again and again for the curb: its look-ahead
-     kept the wheel as it was, but the S-curve straightens out. It crept
-     the last metres for 5-10 s.
-   - A car passing in the lane beside it stopped it half-way in (its back
-     end still in the lane), and passing cars brushed it.
-2. Pickup: the passenger was put where the 150-300 m route happened to end
-   (often beside parked cars). The car then looked for a spot only FORWARD
-   from 30 m before them, so it stopped past them, and the curb search
-   extended the route by ~190 m - which the map drew as the route, with the
-   destination circle at its end.
-
-FIXES  (#47)
-------------
-- Background traffic is "moving" to the curb scan even while it waits:
-  the AV takes the free spot past it and waits behind it like a driver.
-- Merging to the curb lane: it picks a gap in that lane (preferably just
-  behind), eases off to that lane's speed and slips in behind a car; a car
-  pulling away ahead may be closer than for an ordinary lane change. One
-  console line instead of a re-scan every 0.5 s while it waits:
-    Moving over for the curb: waiting for a gap in the lane to the right
-    (a2 in the way), at 5.4 m/s; the spot moves on with the car.
-- Pulling in: the curb look-ahead follows the planned S-curve; a passing
-  car only stops it if going on would bring them closer. Nearly in but at
-  an angle against the curb: it straightens up from there. Now one smooth
-  move of ~5 s.
-- Trip end: each new trip (pickup and drop-off) ends at the free curb spot
-  nearest the planned end (within 40 m). The passenger waits there; at the
-  route end the AV takes the free spot nearest the destination (before or
-  after), and starts pulling over early enough for its speed.
-- The route keeps a destination: the map line and circle, the trip length
-  and the Route panel go to it, not to the road searched beyond it.
-- Console log: everything printed is also saved to
-  logs/console_<date>_<time>.txt (newest 30 kept).
-- Self-test: also reports metres from Pull Over to the stop, and how far
-  from the waiting passenger the AV stopped (checks: <= 100 m, <= 8 m).
-- Fake world (before -> after): curb lane full of traffic, Pull Over from
-  the left lane: 80-320 m -> 40-80 m; pickup: stopped 0-40 m from the
-  passenger -> within 1 m; pull-in: 10+ s crawl -> ~5 s.
-- Tests: 121 (new: waiting car in the lane, dense traffic x4, smooth
-  pull-in x2, next pickup at a free spot x3).
-
-TODO / NEXT TIME
-----------------
-[ ] Merge #47, git pull, restart CarlaUE4.
-[ ] Pull Over in heavy traffic from both lanes: does it get in quickly?
-[ ] Let it do a few pickups: does it stop right by the waiting person?
-    Does the map route end at them?
-[ ] Send the newest logs/console_*.txt (and selftest_report.txt from
-    python tools/carla_selftest.py).
 ==========================================================================
