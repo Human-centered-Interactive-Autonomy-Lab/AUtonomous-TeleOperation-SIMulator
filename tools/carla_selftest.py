@@ -11,6 +11,8 @@ and measures what matters for realism:
   * turns: whether the car came out of each turn in the matching lane (right lane ->
     right lane, left lane -> left lane),
   * pickups: how far from the waiting passenger the AV stopped,
+  * routes: whether any route passes its own end (the map's circle) and comes back to
+    it later (e.g. by going round a block),
   * background cars that disappeared (CARLA deleting them), and any that vanished or
     jumped elsewhere while the AV's cameras could see them,
   * background cars standing still for a long time, and why (a queue or a red light is
@@ -103,6 +105,7 @@ def main() -> int:
     av_waits = {}                    # waiting_for -> longest (s)
     av_wait_since = None
     pickups = []                     # metres from the waiting passenger where the AV stopped for them
+    routes = {}                      # each trip's end (rounded map point) -> does its route pass it first?
     last_mode = None
     route_m_at = []
     tick = 1.0 / 20.0
@@ -190,6 +193,12 @@ def main() -> int:
                 if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING):
                     time.sleep(1.0)
                     sim.resume_autonomy()
+        # Routes: a new trip end -> does the route get there without passing it first?
+        if sim.route is not None:
+            end_x, end_y = sim.route.locations[sim.route.index_at(sim.destination_m)]
+            key = (round(end_x), round(end_y))
+            if key not in routes:
+                routes[key] = _passes_its_end(sim.route, sim.destination_m)
         if sim.mode == DrivingMode.PICKING_UP and last_mode != DrivingMode.PICKING_UP:
             pickup = getattr(sim, "pickup", None)
             if pickup is not None:
@@ -272,6 +281,8 @@ def main() -> int:
     say("Pickups: {}, stopped by the passenger (within 8 m): {}{}".format(
         len(pickups), sum(1 for m in pickups if m <= 8.0),
         "  (" + ", ".join("{:.0f} m".format(m) for m in pickups) + ")" if pickups else ""))
+    say("Routes: {}, passing their own end before getting there: {}".format(
+        len(routes), sum(1 for passes in routes.values() if passes)))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
@@ -306,6 +317,7 @@ def main() -> int:
         ("pull-overs stop within 100 m of pressing Pull Over",
          all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
         ("the AV stops by the waiting passenger (within 8 m)", all(m <= 8.0 for m in pickups)),
+        ("no route passes its own end before getting there", not any(routes.values())),
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),
@@ -318,6 +330,16 @@ def main() -> int:
         handle.write("\n".join(lines) + "\n")
     print("\nReport written to {}".format(options.report))
     return 0 if all(ok for _, ok in checks) else 1
+
+
+def _passes_its_end(route, destination_m: float) -> bool:
+    """True if the route comes within 8 m of its end (either side of the street) well
+    before getting there -- e.g. it laps a block and comes back to it."""
+    end_index = route.index_at(destination_m)
+    end_x, end_y = route.locations[end_index]
+    return any(route.cumulative[index] < destination_m - 40.0 and
+               math.hypot(route.locations[index][0] - end_x, route.locations[index][1] - end_y) < 8.0
+               for index in range(end_index))
 
 
 def _outline_gap(a, a_extent, b, b_extent) -> float:
