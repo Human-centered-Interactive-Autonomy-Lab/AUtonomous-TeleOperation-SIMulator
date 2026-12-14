@@ -99,7 +99,9 @@ intersections); whether every turn ended in the matching lane; how far each
 pull-over went after Pull Over was pressed, and how close to the waiting
 passenger the AV stopped at each pickup; background cars that disappeared (or vanished or jumped while
 the AV's cameras could see them), cars that stood still for over a minute and
-why (a queue or a red light is fine; no visible reason is stuck traffic); and
+why (a queue or a red light is fine; no visible reason is stuck traffic);
+collisions between background cars (at most one per 10 minutes passes);
+whether CARLA ran in lock-step (see below); and
 how many of the map's parked cars were replaced by real parked vehicles. It
 ends with PASS / FAIL lines and writes `selftest_report.txt`:
 
@@ -131,6 +133,13 @@ reason for waiting and collision, with the moment it happened.
   in the street to wait for a spot. The terminal prints the scan, e.g.
   `Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car /
   obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)`.
+* **Free curb right beside it**: when the AV is already in the curb lane and
+  the curb is free just ahead, it starts moving over at once -- in the same
+  moment it starts braking -- in one flatter S-curve (sideways acceleration
+  at most `PULL_IN_LATERAL_ACCEL_MPS2` = 1.5 m/s^2), instead of first braking
+  to walking pace in its lane. At 25 mph it stops at the curb about 24 m on,
+  some 4 s after Pull Over was pressed. If a car ahead in its lane is close
+  to the curb, it slows down first, as before.
 * **Heavy traffic in the curb lane**: the AV picks a gap in it (preferably
   the one just behind, as it is slowing down anyway), eases off to that
   lane's speed and merges in behind a car -- it no longer drives along beside
@@ -196,8 +205,32 @@ of 60 cars, 40 of 40 pedestrians"). Background cars are ordinary cars and vans
 they obey every light and sign, keep their lane and give the AV its turn at
 intersections. AUTOSIM keeps them moving like drivers would, and complete:
 
-* A car waiting for a red light, in a queue, for cross traffic or for the AV's
-  turn is left alone -- queued cars never change lanes or get moved.
+* **Lock-step with CARLA** (`CARLA_SYNCHRONOUS_MODE = True`): AUTOSIM now
+  steps the CARLA world itself, once per frame, the way CARLA's own
+  `generate_traffic.py` does. CARLA's documentation says the Traffic Manager
+  is made for this mode and is unreliable without it (cars brake late and
+  bump into each other), and that pedestrians only walk while the client
+  steps the world. The step is matched to the measured frame rate, so the
+  simulation still runs in real time; on a slow computer (under 10 fps) it
+  runs in slow motion rather than in big jumps, and the terminal says so.
+  `CARLA_SYNCHRONOUS_MODE = False` brings back the old free-running mode.
+  If AUTOSIM is closed hard, CARLA may stay in lock-step and look frozen:
+  start AUTOSIM again (or the scene editor), or restart CARLA.
+* A car waiting for a red light, in a queue, for a pedestrian, for cross
+  traffic or for the AV's turn is left alone -- queued cars never change
+  lanes or get moved.
+* **A car that crashed or stands for good** (no visible reason for 20 s, or
+  8 s after a collision): the cars behind it go around it, one at a time,
+  like around a scenario obstacle (`NPC_GO_AROUND_STUCK_CARS`), so one
+  crashed car no longer blocks a lane forever. If it is tangled up with
+  another car, the two may drive through each other for up to 8 s to get
+  apart (never through the AV, nor with a pedestrian in front).
+* **Collisions between background cars** are reported in the terminal, e.g.
+  `Background traffic: a car collided with a car 85 m from the AV`
+  (`NPC_COLLISION_SENSORS`). With lock-step there should be next to none.
+* Cars are added or moved only where no traffic is coming up within 30 m
+  (`NPC_SPAWN_CLEAR_METERS`), so they never appear right in front of a moving
+  car.
 * A car standing for 20 s for no such reason (e.g. a Traffic Manager deadlock)
   is re-planned, then changes lanes if one is free. Only if it is still stuck
   and out of the cameras' sight (120 m away with a building in between, or
@@ -210,7 +243,8 @@ intersections. AUTOSIM keeps them moving like drivers would, and complete:
   oncoming one too) once it is clear, one car at a time -- no gridlock behind
   a closed lane. A cone at the curb does not stop them at all.
 * Idle pedestrians walk on; a car or pedestrian that CARLA removes (e.g. it
-  fell through the map) is reported and replaced out of sight. CARLA's
+  fell through the map) or a pedestrian knocked down is reported and replaced
+  out of sight. CARLA's
   Traffic Manager normally *deletes* any of its cars that stands still for
   90 s; AUTOSIM's background cars are exempt (role "hero").
 

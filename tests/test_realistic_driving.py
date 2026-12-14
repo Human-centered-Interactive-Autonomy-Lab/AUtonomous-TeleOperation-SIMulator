@@ -119,7 +119,8 @@ def test_pull_over_with_the_curb_full_drives_on_and_stops_after_the_row(fake_car
     run(sim, world, ego, clock, 10.0, until=lambda: ego.loc.x >= 35.0)    # beside the parked cars
     sc.CarlaSimulation.pull_over(sim)
     closest = run(sim, world, ego, clock, 90.0, until=lambda: sim.mode != DrivingMode.PULLING_OVER)
-    assert sim.mode == DrivingMode.PULLED_OVER and closest > 0.5, (sim.mode, sim.stop_reason, closest)
+    # (closest: 3-circle outlines -- 0.5 m is the car in its lane beside the parked row)
+    assert sim.mode == DrivingMode.PULLED_OVER and closest > 0.45, (sim.mode, sim.stop_reason, closest)
     assert ego.loc.x - 2.3 > row[-1] + 2.3
 
 
@@ -793,3 +794,47 @@ def test_next_pickup_waits_at_a_free_curb_spot_and_the_av_stops_beside_them(fake
     assert ego.loc.y > 9.5 - 1.0 - 0.6, ("at the curb", ego.loc.y)
     assert abs(sim.state.route_length_m - sim.destination_m) < 0.01, "the trip's length: to the passenger"
     assert abs(sim.route_polyline()[-1][0] - destination) < 2.5, sim.route_polyline()[-1]
+
+
+def pull_over_at_a_curb_right_beside_the_lane(clock, npcs=()):
+    """AV at 25 mph in the right lane of a road whose curb is right at that lane's edge
+    (no parking strip): pulling over moves it about half a metre over."""
+    sim, world, ego = make(clock, av_x=0.0, speed=11.2, npcs=npcs)
+    sim.target_speed_mph = 25.0
+    sim._curb_edge = lambda lane: lane.lane_width / 2.0
+    run(sim, world, ego, clock, 1.0)
+    log = {"x0": ego.loc.x, "t0": clock[0], "moving_over_at": None, "hardest": 0.0, "v": ego.v}
+
+    def watch():
+        if log["moving_over_at"] is None and ego.loc.y > 5.25 + 0.1:
+            log["moving_over_at"] = clock[0] - log["t0"]
+        if ego.v > 2.0:                       # (the last metre: held with the brake)
+            log["hardest"] = max(log["hardest"], (log["v"] - ego.v) / DT)
+        log["v"] = ego.v
+    sc.CarlaSimulation.pull_over(sim)
+    closest, street_stops = park(sim, world, ego, clock, watch=watch)
+    return sim, world, ego, log, closest, street_stops
+
+
+def test_pull_over_from_speed_heads_for_the_curb_at_once(fake_carla_module):
+    """What operators asked for: press Pull Over and the AV goes for the curb right away --
+    steering over gently while it brakes, like a driver -- instead of first slowing down in
+    its lane and then turning in.  From 25 mph it stops at the curb within about 25 m."""
+    clock = fake_carla_module
+    sim, world, ego, log, closest, street_stops = pull_over_at_a_curb_right_beside_the_lane(clock)
+    assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
+    assert log["moving_over_at"] is not None and log["moving_over_at"] < 1.5, log["moving_over_at"]
+    assert ego.loc.x - log["x0"] < 26.0, ego.loc.x - log["x0"]
+    assert log["hardest"] < 6.0, log["hardest"]                # firm, never a slam on the brakes
+    assert abs(ego.loc.y - (5.25 + 1.75 - 1.0 - 0.3)) < 0.15 and abs(ego.yaw) < 3.0, (ego.loc.y, ego.yaw)
+
+
+def test_pull_over_with_a_car_ahead_in_the_lane_slows_first(fake_carla_module):
+    """A car driving ahead in the curb lane: the AV does not swing toward the curb at speed
+    behind it (it would close in on it braking less than planned) -- it slows first."""
+    clock = fake_carla_module
+    sim, world, ego, log, closest, street_stops = pull_over_at_a_curb_right_beside_the_lane(
+        clock, npcs=[(-2, 40.0, 9.0)])
+    assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
+    assert sim._parking is None or not sim._parking.get("entry_mps")
+    assert closest > 0.5, closest

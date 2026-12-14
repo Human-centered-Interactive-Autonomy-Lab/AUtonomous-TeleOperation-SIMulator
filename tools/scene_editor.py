@@ -81,6 +81,11 @@ class SceneEditor:
                 self.data = json.load(handle)
             map_name = map_name or self.data.get("map")
         self.world = client.get_world()
+        world_settings = self.world.get_settings()
+        if world_settings.synchronous_mode:     # left in lock-step by an AUTOSIM run that was killed
+            world_settings.synchronous_mode = False
+            world_settings.fixed_delta_seconds = None
+            self.world.apply_settings(world_settings)
         if map_name and self.world.get_map().name.split("/")[-1] != map_name:
             print("Loading map {}...".format(map_name))
             self.world = client.load_world(map_name)

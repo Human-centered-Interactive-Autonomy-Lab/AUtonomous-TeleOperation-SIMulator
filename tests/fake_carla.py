@@ -372,6 +372,9 @@ class TrafficManager:
     def get_port(self):
         return 8000
 
+    def set_synchronous_mode(self, on):
+        self.synchronous = on
+
     def __getattr__(self, name):          # auto_lane_change, update_vehicle_lights, ...
         return lambda *a, **k: self.calls.append(name)
 
@@ -392,6 +395,8 @@ class World:
         self.actors, self.env, self.hidden = [], [], set()
         self.library = Library()
         self.props = []
+        self.settings = types.SimpleNamespace(synchronous_mode=False, fixed_delta_seconds=None)
+        self.applied, self.ticks, self.waits, self.tick_error = [], 0, 0, ""
 
     def vehicles(self):
         return [a for a in self.actors if a.is_alive and a.type_id.startswith("vehicle.")]
@@ -401,7 +406,7 @@ class World:
             if "vehicle" in pattern:
                 return self.vehicles()
             if "walker" in pattern:
-                return []
+                return [a for a in self.actors if a.is_alive and a.type_id.startswith("walker.")]
             return []
 
         class ActorList(list):                  # like carla.ActorList: iterable and filterable
@@ -409,8 +414,28 @@ class World:
                 return pick(pattern)
         return ActorList([a for a in self.actors if a.is_alive])
 
-    def wait_for_tick(self):
-        pass
+    def wait_for_tick(self, seconds=None):
+        self.waits += 1
+
+    # Lock-step (synchronous mode): the settings, and a step that only counts.
+    def get_settings(self):
+        return types.SimpleNamespace(**vars(self.settings))
+
+    def apply_settings(self, world_settings):
+        self.settings = types.SimpleNamespace(**vars(world_settings))
+        self.applied.append((world_settings.synchronous_mode, world_settings.fixed_delta_seconds))
+        return self.ticks
+
+    def tick(self, seconds=None):
+        if not self.settings.synchronous_mode:
+            raise RuntimeError("tick() in asynchronous mode")
+        if self.tick_error:
+            raise RuntimeError(self.tick_error)
+        self.ticks += 1
+        return self.ticks
+
+    def get_random_location_from_navigation(self):
+        return Location(0.0, 20.0)
 
     def get_actor(self, actor_id):
         return next((a for a in self.actors if a.id == actor_id and a.is_alive), None)

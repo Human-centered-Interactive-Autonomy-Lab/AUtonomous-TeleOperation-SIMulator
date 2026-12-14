@@ -280,7 +280,7 @@ def parallel_park_poses(start_s: float, start_d: float, radius: float, shift: fl
 def follow_pull_in(car: Car, s: float, d: float, psi: float, speed: float,
                    start_s: float, end_s: float, from_d: float, to_d: float) -> float:
     """Wheel angle (degrees) to follow a pull-in path forward (pure pursuit on the rear axle)."""
-    look = max(2.0, min(4.0, 1.5 + 0.6 * speed))
+    look = max(2.0, min(4.0, 1.5 + 0.6 * speed), min(8.0, 0.8 * speed))     # (further ahead when faster)
     target_d = pull_in_lateral(s + look, start_s, end_s, from_d, to_d)
     alpha = math.atan2(target_d - d, look) - math.radians(psi)
     return math.degrees(math.atan2(2.0 * car.wheelbase * math.sin(alpha), look))

@@ -28,7 +28,9 @@ it re-sends its own controls every tick and would override braking (the
 "car accelerates after E-STOP" problem of earlier prototypes).
 """
 
+import atexit
 import bisect
+import collections
 import math
 import os
 import random
@@ -53,6 +55,7 @@ MPH_TO_MPS = 0.44704
 ROUTE_STEP_METERS = 2.0                   # spacing of route waypoints
 CAMERA_SENSOR_TICK_SECONDS = 1.0 / 30.0   # CARLA renders camera images at most this often
 OBSTACLE_CHECK_EVERY_TICKS = 3            # obstacle scan cost control
+PULL_IN_STOP_DECEL = 1.8                  # m/s^2: the last metres of a pull-in (a free stretch)
 LANE_CHANGE_SKIP_METERS = 8.0             # where in the new lane the car aims first
 OPPOSITE_LANE_RETURN_AFTER_METERS = 35.0  # leave an oncoming lane again after this
 SPAWN_HEIGHT = {"vehicle": 0.3, "walker": 1.0, "prop": 0.1}
@@ -218,6 +221,20 @@ class CarlaSimulation(Simulation):
         self._npc_obstacle_since: Dict[int, float] = {}      # ... standing behind the obstacle since
         self._npc_bypass: Dict[int, Dict[str, Any]] = {}     # background cars driving around an obstacle
         self._next_npc_spawn = 0.0                           # next try to replace lost background cars
+        self._npc_stuck: Dict[int, Any] = {}                 # background cars standing for good (driven around)
+        self._npc_untangle: Dict[int, Tuple[float, List[Any], Any]] = {}   # (until, cars let go of, where it stood)
+        self._npc_sensors: Dict[int, Any] = {}               # background car id -> its collision sensor
+        self._npc_bumps: Any = collections.deque(maxlen=500)  # (car id, other actor, when) from the sensors
+        self._npc_bumped: Dict[int, float] = {}              # background car id -> when it last hit something
+        self._npc_pairs_reported: Dict[Tuple[int, int], float] = {}
+        self.npc_collisions = 0                              # background-car collisions this scenario
+        self._walkers_to_start: List[Tuple[Any, Any]] = []   # their walking AI starts after the next step
+        self._lockstep = False                      # CARLA synchronous mode: the world steps in tick()
+        self._step_seconds = 0.0                    # its fixed step now
+        self._step_measured: Optional[float] = None  # real time between steps (smoothed)
+        self._last_step_at: Optional[float] = None
+        self._next_step_check = 0.0
+        self._exit_hook = False
         self._front_hit: Tuple[float, float, bool] = (0.0, 99.0, False)   # front sensors: (when, metres, vehicle?)
         self._offset_changes: List[Tuple[float, int]] = []   # (route_m, lanes): where the plan's lane offset changes
         self._pass_from_lane: Optional[int] = None  # passing a parked car: the lane it is in
@@ -358,16 +375,19 @@ class CarlaSimulation(Simulation):
                 speed = min(speed, _following_speed(lead[0], lead[1], 0.0))
             forward = self.ego.get_transform().get_forward_vector()
             self.ego.set_target_velocity(carla.Vector3D(forward.x * speed, forward.y * speed, 0.0))
-        self.world.wait_for_tick()
+        self._set_lockstep(True)
+        self._advance_world()
         print("[carla] Scenario ready: route {:.0f} m, {} actors.".format(self.route.end_distance, len(scene.actors)))
 
     def cleanup_scenario(self) -> None:
-        for sensor in list(self.cameras.values()):
+        self._set_lockstep(False)        # the server runs freely between scenarios (and after AUTOSIM)
+        for sensor in list(self.cameras.values()) + list(self._npc_sensors.values()):
             try:
                 sensor.stop()
             except RuntimeError:
                 pass
         self.cameras = {}
+        self._npc_sensors = {}
         for actor in self.spawned:
             if actor.type_id.startswith("controller.ai.walker"):
                 try:
@@ -385,6 +405,9 @@ class CarlaSimulation(Simulation):
         self._npc_bypass = {}
         self._npc_obstacle_since = {}
         self._npc_obstacle_lane_changed = {}
+        self._npc_stuck, self._npc_untangle, self._npc_bumped, self._npc_pairs_reported = {}, {}, {}, {}
+        self._npc_bumps.clear()
+        self._walkers_to_start = []
         self.dropoff = None
         self.pickup = None
         self.ego = None
@@ -417,6 +440,7 @@ class CarlaSimulation(Simulation):
         if self._tick_count % 2 == 0:
             self._referee_intersection()
             self._keep_traffic_off_obstacles()
+        self._step_world()
         return self.state
 
     def camera_frames(self) -> Dict[str, Tuple[float, Any]]:
@@ -1566,6 +1590,9 @@ class CarlaSimulation(Simulation):
         for car_id in list(self._npc_bypass):
             self._continue_npc_bypass(car_id, now)
         obstacles = [a for a in self.spawned if a.id in self.scene_actor_ids and not a.type_id.startswith("walker.")]
+        # Background cars standing for good (after a bump, ...): driven around like a
+        # broken-down car, not queued behind for good.
+        obstacles += [c for c in self._npc_stuck.values() if c.id not in self._npc_bypass and c.is_alive]
         blocked = {}
         for car in self._npc_cars if obstacles else ():
             if car.id in self._npc_held or car.id in self._npc_bypass:
@@ -1578,7 +1605,7 @@ class CarlaSimulation(Simulation):
                     continue                              # (nothing near: no need to look closer)
             except RuntimeError:
                 continue
-            hit = self._npc_obstacle_ahead(car, self._npc_path(car, 45.0), obstacles)
+            hit = self._npc_obstacle_ahead(car, self._npc_path(car, 45.0), [o for o in obstacles if o.id != car.id])
             if hit is None or hit["near"] > 40.0:
                 continue
             blocked[car.id] = car
@@ -1718,9 +1745,9 @@ class CarlaSimulation(Simulation):
         lane there all along, and that lane clear (both directions) well past the obstacle;
         one car at a time per obstacle."""
         members = {actor.id for actor in hit["actors"]}
-        if any(state["around"] and members & {actor.id for actor in state["actors"]}
+        if any(state["around"] and (members | {car.id}) & {actor.id for actor in state["actors"]}
                for state in self._npc_bypass.values()):
-            return False                                  # someone is going around it already
+            return False                                  # someone is going around it (or this car) already
         reach = hit["far"] + settings.NPC_GO_AROUND_CLEAR_METERS
         path = self._npc_path(car, reach + 15.0, behind=25.0)
         if len(path) < 2:
@@ -2243,15 +2270,18 @@ class CarlaSimulation(Simulation):
 
     def _pull_over_speed_cap_kmh(self) -> float:
         """Looking for a spot: no faster than CURB_SEARCH_SPEED_MPH; with one ahead, slowing
-        down so the car is at PULL_OVER_SPEED_MPH where it starts to steer in."""
+        down (PULL_OVER_DECEL_MPS2) so the car is at its entry speed where it starts to steer in."""
         cap = settings.CURB_SEARCH_SPEED_MPH * MPH_TO_MPS
         park = self._parking
         if park is not None and park["spot"] is not None:
             slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
             if park["spot"]["kind"] == "drive_in":
-                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
+                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS,
+                           park["spot"].get("entry_mps") or 0.0)
             to_start = max(0.0, park["spot"]["start_m"] - self.state.route_traveled_m)
-            cap = min(cap, math.sqrt(slow * slow + 2.0 * settings.PULL_OVER_DECEL_MPS2 * to_start))
+            # A spot found: on toward it at speed and brake for it like a driver (not
+            # crawling there at the search speed).
+            cap = math.sqrt(slow * slow + 2.0 * settings.PULL_OVER_DECEL_MPS2 * to_start)
             merge = self._merge_speed()
             if merge is not None:
                 cap = merge                                # (the spot moves on until it is in that lane)
@@ -2476,7 +2506,7 @@ class CarlaSimulation(Simulation):
                 why = []
                 plan = self._spot_plan(place, car, obstacles, ready, from_d, lanes_to_go, tried=tried, why=why)
                 if plan is not None:
-                    return plan
+                    return self._heading_there_at_once(plan, car, obstacles, ready, from_d, lanes_to_go)
                 if scan is not None:
                     scan.append((place, why[-1] if why else "?"))
             if scan is not None:
@@ -2486,11 +2516,26 @@ class CarlaSimulation(Simulation):
             why: List[str] = []
             plan = self._spot_plan(spot_m, car, obstacles, ready, from_d, lanes_to_go, tried=tried, why=why)
             if plan is not None:
-                return plan
+                return self._heading_there_at_once(plan, car, obstacles, ready, from_d, lanes_to_go)
             if scan is not None:
                 scan.append((spot_m, why[-1] if why else "?"))
             spot_m += 1.0
         return None
+
+    def _heading_there_at_once(self, plan: Dict[str, Any], car, obstacles, ready: Dict[str, float], from_d: float,
+                               lanes_to_go: int) -> Dict[str, Any]:
+        """A pull-in found that starts only after slowing down in the lane: if one up to 3 m
+        further on can start at once (steering toward the curb while braking), take that --
+        the car heads for the curb right away, as the operator expects, for a metre or two more."""
+        if plan["kind"] != "drive_in" or plan.get("entry_mps") or \
+                self.state.speed_mps <= settings.PULL_IN_SPEED_MPH * MPH_TO_MPS + 0.5:
+            return plan
+        for extra in (1.0, 2.0, 3.0):
+            other = self._spot_plan(plan["route_m"] + extra, car, obstacles, ready, from_d, lanes_to_go,
+                                    kinds=("drive_in",))
+            if other is not None and other.get("entry_mps"):
+                return other
+        return plan
 
     def _scan_report(self, scan: List[Tuple[float, str]], found: Optional[Dict[str, Any]]) -> str:
         """The curb scan as one line: stretches ahead and why the car does not stop there."""
@@ -2570,6 +2615,31 @@ class CarlaSimulation(Simulation):
         return any(junction["entry_m"] - before < to_m and junction["exit_m"] + after > from_m
                    for junction in self._route_junctions())
 
+    def _pull_in_entry_speed(self, length: float, shift: float) -> float:
+        """The fastest the car may start a forward pull-in ``length`` metres long that moves it
+        ``shift`` metres sideways: gentle in the bends (PULL_IN_LATERAL_ACCEL_MPS2 where the S
+        is sharpest) and able to stop at its end (PULL_OVER_DECEL_MPS2, the last 4 m at
+        PULL_IN_STOP_DECEL)."""
+        bend = math.sqrt(settings.PULL_IN_LATERAL_ACCEL_MPS2 * length * length / (6.0 * max(0.05, abs(shift))))
+        stop = math.sqrt(2.0 * PULL_IN_STOP_DECEL * 4.0 + 2.0 * settings.PULL_OVER_DECEL_MPS2 * max(0.0, length - 4.3))
+        return min(bend, stop, self.target_speed_mph * MPH_TO_MPS)
+
+    def _pull_in_length_from(self, speed: float, shift: float) -> float:
+        """The shortest pull-in the car can start right away at ``speed`` (see _pull_in_entry_speed)."""
+        bend = speed * math.sqrt(6.0 * max(0.05, abs(shift)) / settings.PULL_IN_LATERAL_ACCEL_MPS2)
+        stop = 4.3 + max(0.0, speed * speed - 2.0 * PULL_IN_STOP_DECEL * 4.0) / (2.0 * settings.PULL_OVER_DECEL_MPS2)
+        return max(bend, stop) + 0.2
+
+    def _traffic_ahead_near_curb(self, obstacles, spot_m: float, lane_d: float) -> bool:
+        """Anything moving (traffic, a pedestrian) in the curb lane between the car and a
+        little past ``spot_m``?"""
+        traveled = self.state.route_traveled_m
+        for m, lateral, _, half_length, half_width, moving, _ in obstacles:
+            if moving and traveled < m + half_length and m - half_length < spot_m + 12.0 \
+                    and lateral + half_width > lane_d - 2.2:
+                return True
+        return False
+
     def _spot_plan(self, spot_m: float, car, obstacles, ready: Dict[str, float], from_d: float, lanes_to_go: int,
                    kinds: Sequence[str] = ("drive_in", "parallel"), tried: Optional[set] = None,
                    why: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
@@ -2619,8 +2689,9 @@ class CarlaSimulation(Simulation):
                     return True
             return False
 
-        def approach_problem(start_m: float, end_m: float, kind: str) -> Optional[str]:
-            if start_m < ready[kind]:
+        def approach_problem(start_m: float, end_m: float, kind: str,
+                             earliest: Optional[float] = None) -> Optional[str]:
+            if start_m < (ready[kind] if earliest is None else min(ready[kind], earliest)):
                 return "too close to stop for"
             if self._junction_near(start_m - half, end_m + half, 2.0, 2.0):
                 return "intersection"
@@ -2639,17 +2710,34 @@ class CarlaSimulation(Simulation):
         plan = {"route_m": spot_m, "lanes": lanes, "target_d": target_d, "curb_d": curb_d, "from_d": from_d}
         reason = None
         if "drive_in" in kinds:
-            shortest = parking.pull_in_length(car, target_d - from_d)
-            for length in sorted({round(max(1.4 * shortest, 10.0), 1), round(1.15 * shortest, 1),
-                                  round(shortest, 1)}, reverse=True):
+            shift = target_d - from_d
+            shortest = parking.pull_in_length(car, shift)
+            classic = {round(max(1.4 * shortest, 10.0), 1), round(1.15 * shortest, 1), round(shortest, 1)}
+            # Like a driver: steer gently toward the curb while still braking from speed (a
+            # longer, flatter S), rather than first slowing to PULL_IN_SPEED_MPH -- the car
+            # heads for the curb at once when Pull Over is pressed.  Only with nothing
+            # moving ahead in the curb lane (it slows down faster than the traffic there).
+            fast = {}
+            speed = self.state.speed_mps
+            if speed > settings.PULL_IN_SPEED_MPH * MPH_TO_MPS + 0.5 and not self._traffic_ahead_near_curb(
+                    obstacles, spot_m, lane_d):
+                longest = self._pull_in_length_from(speed, shift)
+                for share in (1.0, 0.8, 0.65):
+                    length = round(longest * share, 1)
+                    entry = self._pull_in_entry_speed(length, shift)
+                    if length > max(classic) + 1.0 and entry > settings.PULL_IN_SPEED_MPH * MPH_TO_MPS:
+                        braking = max(0.0, speed * speed - entry * entry) / (2.0 * settings.PULL_OVER_DECEL_MPS2)
+                        fast[length] = (entry, traveled + max(braking, lane_change_room) + 1.0)
+            for length in sorted(classic | set(fast), reverse=True):
                 start_m = spot_m - length
-                problem = approach_problem(start_m, spot_m, "drive_in")
+                entry, earliest = fast.get(length, (None, None))
+                problem = approach_problem(start_m, spot_m, "drive_in", earliest)
                 if problem is not None:
                     reason = reason or problem
                     continue
                 poses = parking.pull_in_poses(end_s - length, end_s, from_d, target_d)
                 if parking.path_clear(car, poses, standing, parking.STATIC_CLEARANCE_M, curb_d):
-                    plan.update(kind="drive_in", start_m=start_m, length=length)
+                    plan.update(kind="drive_in", start_m=start_m, length=length, entry_mps=entry)
                     return plan
                 reason = "too short to pull in"
         if "parallel" not in kinds or not settings.PARALLEL_PARKING:
@@ -2872,6 +2960,7 @@ class CarlaSimulation(Simulation):
                 goal = 0.5 * (max(behind) + min(ahead))
         self._parking.update(phase=phase, frame=frame, start_s=s, from_d=d, stop_s=stop_s, stop_d=stop_d, goal=goal,
                              end_s=end_s, target_d=spot["target_d"], curb_d=spot["curb_d"], kind=spot["kind"],
+                             entry_mps=spot.get("entry_mps"),
                              phase_since=time.monotonic(), blocked_since=None, moves=0, direction=0,
                              last_direction=0, segment_from=None)
         try:
@@ -2933,9 +3022,16 @@ class CarlaSimulation(Simulation):
                     return self._next_parking_phase("settle")
                 return self._parking_wait(blocker, abort_after=10.0)
             park["blocked_since"] = None
+            left = max(0.0, remaining - 0.1)
+            room = 2.0 * 1.2 * left                       # (stopping gently beside the space)
             if phase == "drive_in":
                 slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
-            wanted = min(slow, max(0.5, math.sqrt(2.0 * 1.2 * max(0.0, remaining - 0.1))))
+                room = 2.0 * PULL_IN_STOP_DECEL * left    # (no long creep to the end of a free stretch)
+                if park.get("entry_mps"):                 # begun while braking from speed: brake on
+                    slow = max(slow, park["entry_mps"])
+                    room = 2.0 * PULL_IN_STOP_DECEL * min(left, 4.0) + \
+                        2.0 * settings.PULL_OVER_DECEL_MPS2 * max(0.0, left - 4.0)
+            wanted = min(slow, max(0.5, math.sqrt(room)))
             throttle, brake = parking.speed_control(speed, wanted)
             return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake)
 
@@ -3687,6 +3783,121 @@ class CarlaSimulation(Simulation):
             world_settings.synchronous_mode = False
             world_settings.fixed_delta_seconds = None
             self.world.apply_settings(world_settings)
+
+    def _set_lockstep(self, on: bool) -> None:
+        """Lock-step (CARLA's synchronous mode) on or off, for the world and its Traffic
+        Manager together (see settings.CARLA_SYNCHRONOUS_MODE).  On: the world advances only
+        when tick() steps it, by a fixed step that follows the real frame time."""
+        on = bool(on) and settings.CARLA_SYNCHRONOUS_MODE and self.world is not None
+        if on == self._lockstep:
+            return
+        manager = self._traffic_manager
+        try:
+            if not on and manager is not None:
+                manager.set_synchronous_mode(False)     # first: it would wait for steps that never come
+            world_settings = self.world.get_settings()
+            if on:
+                self._step_seconds = self._step_seconds or max(settings.CARLA_STEP_MIN_SECONDS,
+                                                               1.0 / max(1, settings.GUI_FRAMES_PER_SECOND))
+                world_settings.synchronous_mode = True
+                world_settings.fixed_delta_seconds = self._step_seconds
+            else:
+                world_settings.synchronous_mode = False
+                world_settings.fixed_delta_seconds = None
+            self.world.apply_settings(world_settings)
+            if on and manager is not None:
+                manager.set_synchronous_mode(True)
+        except (AttributeError, RuntimeError) as error:
+            print("[carla] Could not switch {} lock-step mode ({}).".format("to" if on else "out of", error))
+            if on:
+                try:                                    # stay (or get back) in free-running mode
+                    if manager is not None:
+                        manager.set_synchronous_mode(False)
+                    self._make_asynchronous()
+                except (AttributeError, RuntimeError):
+                    pass
+            self._lockstep = False
+            return
+        self._lockstep = on
+        self._last_step_at = None
+        if on and not self._exit_hook:
+            atexit.register(self._free_running_at_exit)   # (AUTOSIM ending on an error: never a frozen server)
+            self._exit_hook = True
+        if on:
+            print("[carla] Lock-step mode: the world advances {:.3f} s per frame; the Traffic Manager plans every "
+                  "background car for every step.".format(self._step_seconds))
+
+    def _free_running_at_exit(self) -> None:
+        try:
+            self._set_lockstep(False)
+        except Exception:                               # (exiting anyway)
+            pass
+
+    def _advance_world(self) -> None:
+        """One world step: in lock-step mode tick it, otherwise wait for the server's next
+        frame.  (Either one also moves CARLA's pedestrians on: their walking AI runs in
+        this client, only when it ticks or waits for the world.)"""
+        try:
+            if self._lockstep:
+                self.world.tick(settings.CARLA_TIMEOUT_SECONDS)
+            else:
+                self.world.wait_for_tick(settings.CARLA_TIMEOUT_SECONDS)
+        except RuntimeError as error:
+            if self._lockstep:
+                print("[carla] The CARLA server did not answer a step ({}); back to free-running mode.".format(error))
+                self._set_lockstep(False)
+            return
+        self._start_waiting_walkers()
+
+    def _step_world(self) -> None:
+        """Once per frame (end of tick): advance the world by one step; in lock-step mode the
+        step follows the measured frame time (so simulated time keeps pace with real time)."""
+        if not self._lockstep:
+            try:
+                self.world.wait_for_tick(2.0)       # (pedestrians walk; frames no faster than the server's)
+            except RuntimeError:
+                pass
+            self._start_waiting_walkers()
+            return
+        now = time.monotonic()
+        if self._last_step_at is not None and now - self._last_step_at < 0.5:     # (not across a pause)
+            period = now - self._last_step_at
+            self._step_measured = period if self._step_measured is None else \
+                0.95 * self._step_measured + 0.05 * period
+        self._last_step_at = now
+        if self._step_measured is not None and now >= self._next_step_check:
+            self._next_step_check = now + 2.0
+            wanted = min(settings.CARLA_STEP_MAX_SECONDS, max(settings.CARLA_STEP_MIN_SECONDS, self._step_measured))
+            if abs(wanted - self._step_seconds) > 0.15 * self._step_seconds:
+                try:
+                    world_settings = self.world.get_settings()
+                    world_settings.fixed_delta_seconds = wanted
+                    self.world.apply_settings(world_settings)
+                    print("[carla] Lock-step: {:.0f} frames a second; the world now advances {:.3f} s per step{}.".format(
+                        1.0 / self._step_measured, wanted,
+                        "" if wanted >= self._step_measured - 0.005 else " (slow motion: the server is slower than "
+                        "{:.0f} frames a second)".format(1.0 / settings.CARLA_STEP_MAX_SECONDS)))
+                    self._step_seconds = wanted
+                except RuntimeError:
+                    pass
+        self._advance_world()
+
+    def _start_waiting_walkers(self) -> None:
+        """Start the walking AI of background pedestrians spawned before the last step (as
+        CARLA's own generate_traffic.py: before it, the client does not know where they
+        stand yet and CARLA would place them at the map's origin)."""
+        if not self._walkers_to_start:
+            return
+        waiting, self._walkers_to_start = self._walkers_to_start, []
+        for walker, controller in waiting:
+            try:
+                if not (walker.is_alive and controller.is_alive):
+                    continue
+                controller.start()
+                self._walk_somewhere(controller)
+                controller.set_max_speed(1.0 + random.random() * 0.6)
+            except RuntimeError:
+                continue
 
     def _clear_leftovers(self) -> None:
         """Start every scenario from a clean world.  The CARLA server keeps every vehicle,
@@ -4587,7 +4798,7 @@ class CarlaSimulation(Simulation):
             return
         traffic_manager = self.client.get_trafficmanager()
         self._traffic_manager = traffic_manager
-        traffic_manager.set_synchronous_mode(False)
+        traffic_manager.set_synchronous_mode(self._lockstep)
         for setting, value in (("set_global_distance_to_leading_vehicle", settings.NPC_FOLLOW_DISTANCE_METERS),
                                ("global_percentage_speed_difference", settings.NPC_SPEED_BELOW_LIMIT_PERCENT),
                                ("set_respawn_dormant_vehicles", False)):      # never remove cars far away
@@ -4597,6 +4808,7 @@ class CarlaSimulation(Simulation):
                 pass
         cars = sum(self._spawn_npc_car(away_from_ego=15.0) for _ in range(vehicles))
         people = sum(self._spawn_npc_walker() for _ in range(walkers))
+        self._advance_world()                  # (the pedestrians start walking once the client knows them)
         print("[carla] Background traffic: {} of {} cars, {} of {} pedestrians.".format(cars, vehicles, people, walkers))
 
     def _npc_spawn_points(self, away_from_ego: float) -> List[Any]:
@@ -4640,7 +4852,7 @@ class CarlaSimulation(Simulation):
                 looked += 1
                 if looked > 12:
                     return False
-                if not self._out_of_sight(point.location):
+                if not self._out_of_sight(point.location) or not self._spawn_clear(point.location):
                     continue
             blueprint = random.choice(blueprints)
             if blueprint.has_attribute("role_name"):
@@ -4673,7 +4885,154 @@ class CarlaSimulation(Simulation):
                     pass
             self.spawned.append(car)
             self._npc_cars.append(car)
+            self._attach_npc_sensor(car)
             return True
+        return False
+
+    def _spawn_clear(self, location, skip=None) -> bool:
+        """No vehicle within NPC_SPAWN_CLEAR_METERS of ``location`` (other than ``skip``):
+        a car placed there standing still is not run into by traffic coming up its lane."""
+        try:
+            vehicles = list(self.world.get_actors().filter("vehicle.*"))
+        except RuntimeError:
+            return False
+        for other in vehicles:
+            if skip is not None and other.id == skip.id:
+                continue
+            try:
+                if other.get_location().distance(location) < settings.NPC_SPAWN_CLEAR_METERS:
+                    return False
+            except RuntimeError:
+                continue
+        return True
+
+    def _attach_npc_sensor(self, car) -> None:
+        """A collision sensor on a background car: its collisions are reported (console,
+        self-test), and a car that hit something and stands is helped on sooner."""
+        if not settings.NPC_COLLISION_SENSORS:
+            return
+        try:
+            blueprint = self.world.get_blueprint_library().find("sensor.other.collision")
+            sensor = self.world.spawn_actor(blueprint, carla.Transform(), attach_to=car)
+        except (AttributeError, IndexError, RuntimeError, TypeError):
+            return
+        car_id, bumps = car.id, self._npc_bumps
+        try:
+            sensor.listen(lambda event: bumps.append((car_id, event.other_actor, time.monotonic())))
+        except (AttributeError, RuntimeError):
+            pass
+        self.spawned.append(sensor)
+        self._npc_sensors[car_id] = sensor
+
+    def _drop_npc_sensor(self, car_id: int) -> None:
+        sensor = self._npc_sensors.pop(car_id, None)
+        if sensor is None:
+            return
+        if sensor in self.spawned:
+            self.spawned.remove(sensor)
+        try:
+            sensor.stop()
+            sensor.destroy()
+        except RuntimeError:
+            pass
+
+    def _report_npc_bumps(self, now: float) -> None:
+        """Report background cars' collisions (once per pair of cars, not every frame they touch)."""
+        while self._npc_bumps:
+            car_id, other, when = self._npc_bumps.popleft()
+            try:
+                other_id, kind = other.id, other.type_id
+            except (AttributeError, RuntimeError):
+                continue
+            if not kind.startswith(("vehicle.", "walker.")):
+                continue                                  # (a curb, a pole: not a collision with traffic)
+            self._npc_bumped[car_id] = when
+            if kind.startswith("vehicle."):
+                self._npc_bumped[other_id] = when
+            if self.ego is not None and other_id == self.ego.id:
+                continue                                  # (the AV's own sensor reports its collisions)
+            pair = (min(car_id, other_id), max(car_id, other_id))
+            last = self._npc_pairs_reported.get(pair)
+            self._npc_pairs_reported[pair] = when
+            if last is not None and when - last < 10.0:
+                continue                                  # (still touching: the same collision)
+            self.npc_collisions += 1
+            car = next((c for c in self._npc_cars if c.id == car_id), None)
+            try:
+                spot = car.get_location()
+                metres = spot.distance(self.ego.get_location())
+                seen = not self._out_of_sight(spot)
+            except (AttributeError, RuntimeError):
+                continue
+            print("[carla] Background traffic: a car collided with {} at ({:.0f}, {:.0f}), {:.0f} m from the AV{}.".format(
+                "a pedestrian" if kind.startswith("walker.") else "another background car" if other_id in
+                {c.id for c in self._npc_cars} else _describe(other), spot.x, spot.y, metres,
+                " -- in the cameras' view" if seen else ""))
+
+    def _untangle_npc(self, car) -> None:
+        """A background car standing for no reason with its own way clear: after a bump the
+        Traffic Manager can stay locked on the cars touching it (beside or behind it).  Let
+        it go of those -- never of the AV or of anything in its way -- for a few seconds,
+        so it drives off; then it watches them again."""
+        if car.id in self._npc_untangle or self._npc_vehicle_ahead(car, reach=10.0) is not None \
+                or self._npc_walker_ahead(car, reach=10.0):
+            return
+        try:
+            here = car.get_location()
+            vehicles = list(self.world.get_actors().filter("vehicle.*"))
+        except RuntimeError:
+            return
+        others = []
+        for other in vehicles:
+            if other.id == car.id or (self.ego is not None and other.id == self.ego.id):
+                continue
+            try:
+                if other.get_location().distance(here) > 8.0:
+                    continue
+                self._traffic_manager.collision_detection(car, other, False)
+            except (AttributeError, RuntimeError, TypeError):
+                continue
+            others.append(other)
+        if others:
+            self._npc_untangle[car.id] = (time.monotonic() + 8.0, others, here)
+            print("[carla] A background car standing beside / behind {} other car(s) with its way clear: "
+                  "let go of them to drive off.".format(len(others)))
+
+    def _end_untangle(self, car_id: int) -> None:
+        entry = self._npc_untangle.pop(car_id, None)
+        if entry is None:
+            return
+        car = next((c for c in self._npc_cars if c.id == car_id), None)
+        if car is None:
+            return
+        for other in entry[1]:
+            try:
+                self._traffic_manager.collision_detection(car, other, True)
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+
+    def _npc_walker_ahead(self, car, reach: float) -> bool:
+        """Is a pedestrian on a background car's way within ``reach`` metres of its front?"""
+        path = self._npc_path(car, reach + 5.0)
+        if len(path) < 2:
+            return False
+        route = _Route(path)
+        try:
+            here, half = car.get_location(), car.bounding_box.extent
+            walkers = list(self.world.get_actors().filter("walker.*"))
+        except RuntimeError:
+            return False
+        front = route.project(here.x, here.y)[0] + half.x
+        for walker in walkers:
+            try:
+                location = walker.get_location()
+            except RuntimeError:
+                continue
+            if location.distance(here) > reach + 10.0:
+                continue
+            along, lateral, _ = route.project(location.x, location.y)
+            if -1.0 < along - front < reach and abs(lateral) < half.y + 1.0:
+                return True
         return False
 
     def _walk_somewhere(self, controller) -> None:
@@ -4697,9 +5056,7 @@ class CarlaSimulation(Simulation):
                 continue
             controller = self.world.spawn_actor(library.find("controller.ai.walker"), carla.Transform(), walker)
             self.spawned += [walker, controller]
-            controller.start()
-            self._walk_somewhere(controller)
-            controller.set_max_speed(1.0 + random.random() * 0.6)
+            self._walkers_to_start.append((walker, controller))      # walks after the next world step
             self._npc_walkers.append((walker, controller))
             return True
         return False
@@ -4725,6 +5082,15 @@ class CarlaSimulation(Simulation):
         if self._traffic_manager is None or now < self._next_traffic_check:
             return
         self._next_traffic_check = now + 1.0
+        self._report_npc_bumps(now)
+        for car_id, (until, _, start) in list(self._npc_untangle.items()):
+            car = next((c for c in self._npc_cars if c.id == car_id), None)
+            try:
+                moved_off = car is None or not car.is_alive or car.get_location().distance(start) > 10.0
+            except RuntimeError:
+                moved_off = True
+            if moved_off or now >= until:
+                self._end_untangle(car_id)
         alive = []
         for car in self._npc_cars:
             if not car.is_alive:
@@ -4733,6 +5099,8 @@ class CarlaSimulation(Simulation):
                 if car in self.spawned:
                     self.spawned.remove(car)
                 self._npc_bypass.pop(car.id, None)
+                self._npc_stuck.pop(car.id, None)
+                self._drop_npc_sensor(car.id)
                 continue
             alive.append(car)
             try:
@@ -4742,14 +5110,18 @@ class CarlaSimulation(Simulation):
             watch = self._npc_watch.setdefault(car.id, {"spot": here, "since": now, "tries": 0})
             if here.distance(watch["spot"]) > 1.0 or car.id in self._npc_held or car.id in self._npc_bypass:
                 watch.update(spot=here, since=now, tries=0)    # moving, or waiting for the AV / going around
+                if self._npc_stuck.pop(car.id, None) is not None:
+                    print("[carla] The background car that stood still drives on again.")
         self._npc_cars = alive
         reasons: Dict[int, str] = {}
         for car in alive:
             watch = self._npc_watch[car.id]
-            if now - watch["since"] < settings.NPC_STUCK_SECONDS:
+            # A car that hit something (or was hit) and stands: helped on sooner.
+            bumped = now - self._npc_bumped.get(car.id, -1e9) < 60.0
+            if now - watch["since"] < (min(8.0, settings.NPC_STUCK_SECONDS) if bumped else settings.NPC_STUCK_SECONDS):
                 continue
             reason = self._npc_wait_reason(car, reasons)
-            if reason in ("red light", "queue", "the AV's turn", "cross traffic"):
+            if reason in ("red light", "queue", "the AV's turn", "cross traffic", "pedestrian"):
                 watch.update(since=now, tries=0)             # just waiting, like any driver
                 continue
             watch["since"] = now
@@ -4762,9 +5134,14 @@ class CarlaSimulation(Simulation):
                     break                                    # no free spot out of sight now: try again later
 
         walkers = []
+        starting = {walker.id for walker, _ in self._walkers_to_start}
         for walker, controller in self._npc_walkers:
-            if not walker.is_alive:
-                print("[carla] A background pedestrian was removed by CARLA; replacing it.")
+            knocked_down = walker.is_alive and walker.id not in starting and not controller.is_alive
+            if not walker.is_alive or knocked_down:
+                # Knocked down by a car, CARLA ends its walking AI and leaves it lying on
+                # the road (where every car would stop for it for good): taken away.
+                print("[carla] A background pedestrian was {}; replacing it.".format(
+                    "knocked down by a vehicle" if knocked_down else "removed by CARLA"))
                 for actor in (walker, controller):
                     if actor in self.spawned:
                         self.spawned.remove(actor)
@@ -4773,6 +5150,11 @@ class CarlaSimulation(Simulation):
                     controller.destroy()
                 except RuntimeError:
                     pass
+                if knocked_down:
+                    try:
+                        walker.destroy()
+                    except RuntimeError:
+                        pass
                 continue
             walkers.append((walker, controller))
             watch = self._npc_watch.setdefault(walker.id, {"spot": walker.get_location(), "since": now})
@@ -4787,10 +5169,11 @@ class CarlaSimulation(Simulation):
 
     def _npc_wait_reason(self, car, known: Optional[Dict[int, str]] = None, chain: frozenset = frozenset()) -> str:
         """Why a background car is standing still: "red light", "the AV's turn",
-        "cross traffic" (passing in the intersection it waits at), "queue" (behind a car
+        "pedestrian" (one on its way), "cross traffic" (passing in the intersection it waits at), "queue" (behind a car
         that is moving or waiting itself), "AV" (behind the AV), "obstacle" (a scene
-        obstacle or a parked vehicle), "deadlock" (cars waiting for each other in a
-        circle) or "" (no reason to be seen)."""
+        obstacle or a parked vehicle), "stuck car" (right behind a background car that
+        stands for good, see _help_stuck_npc), "deadlock" (cars waiting for each other in
+        a circle) or "" (no reason to be seen)."""
         known = {} if known is None else known
         if car.id in known:
             return known[car.id]
@@ -4805,6 +5188,8 @@ class CarlaSimulation(Simulation):
                     reason = "red light"
             except (AttributeError, RuntimeError):
                 pass
+        if not reason and self._npc_walker_ahead(car, reach=12.0):
+            reason = "pedestrian"
         if not reason:
             ahead = self._npc_vehicle_ahead(car)
             npc_ids = {other.id for other in self._npc_cars}
@@ -4816,6 +5201,8 @@ class CarlaSimulation(Simulation):
                 reason = "obstacle"
             elif ahead.id in chain or ahead.id == car.id:
                 reason = "deadlock"
+            elif ahead.id in self._npc_stuck:
+                reason = "stuck car"
             else:
                 try:
                     velocity = ahead.get_velocity()
@@ -4897,9 +5284,17 @@ class CarlaSimulation(Simulation):
         except (AttributeError, RuntimeError):
             return
         why = {"": "no visible reason", "deadlock": "cars waiting for each other", "AV": "behind the stopped AV",
-               "obstacle": "behind an obstacle"}.get(reason, reason)
-        if tries == 1 and reason in ("", "deadlock") and not in_junction:
-            self._npc_replan(car)                          # the Traffic Manager's own state may be stuck
+               "obstacle": "behind an obstacle", "stuck car": "behind a car that stands for good"}.get(reason, reason)
+        if reason in ("", "deadlock") and settings.NPC_GO_AROUND_STUCK_CARS and car.id not in self._npc_stuck:
+            # Like a broken-down car: the cars behind it change lanes or drive around it
+            # (_keep_traffic_off_obstacles) -- no queue behind it for good.
+            self._npc_stuck[car.id] = car
+            print("[carla] A background car stands still ({}{}); the cars behind it go around it.".format(
+                why, ", after a collision" if time.monotonic() - self._npc_bumped.get(car.id, -1e9) < 60.0 else ""))
+        if tries == 1 and reason in ("", "deadlock"):
+            if not in_junction:
+                self._npc_replan(car)                      # the Traffic Manager's own state may be stuck
+            self._untangle_npc(car)                        # locked on the cars it touches: let it drive off
             return
         if tries <= 2:
             if reason != "obstacle" or car.id not in self._npc_blocked:   # (scene obstacles: handled there)
@@ -4913,9 +5308,15 @@ class CarlaSimulation(Simulation):
                           tries * settings.NPC_STUCK_SECONDS, why))
             return
         for point in self._npc_spawn_points(settings.NPC_RELOCATE_MIN_DISTANCE_METERS)[:20]:
-            if self._out_of_sight(point.location):
+            if self._out_of_sight(point.location) and self._spawn_clear(point.location, skip=car):
                 self._end_npc_bypass(car.id)               # (no lane offset left over)
+                self._end_untangle(car.id)
+                self._npc_stuck.pop(car.id, None)
                 car.set_transform(point)
+                try:
+                    car.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
+                except (AttributeError, RuntimeError):
+                    pass
                 self._npc_replan(car)
                 self._npc_watch[car.id] = {"spot": point.location, "since": time.monotonic(), "tries": 0}
                 print("[carla] A background car stuck for {:.0f} s ({}) out of the cameras' sight was moved to "
