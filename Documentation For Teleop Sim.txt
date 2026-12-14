@@ -997,6 +997,18 @@ NOTE: tested in the fake CARLA only; CARLA results came from my runs.
   only one at a time, and "git pull" before starting.
 - Heavy traffic test:
     python -m autosim --scenarios scenarios/heavy_traffic_battery.csv --participant TRAFFIC --wait-time 0
+- Claude Code in the cloud (claude.ai/code; #45 was made this way):
+  Claude works on a temporary Linux machine (4 CPUs, 15 GB RAM, no GPU,
+  ~60 GB disk) with a fresh copy of the repo. It is NOT a server I can
+  log into or leave running: it is deleted after a while, so all work
+  must be pushed to GitHub. Its internet is limited (GitHub, pip, ...).
+  It cannot run CARLA (no GPU, no screen): it changes the code and runs
+  the tests in the fake CARLA; CARLA checks stay on my computers.
+- Its branch gets a random name, e.g. claude/sleepy-hawking-d5ss6r. The
+  name means nothing; the branch keeps the work apart from main until I
+  merge its pull request. Merged or not: the PR page says "Merged"; after
+  "git pull" the commit is in "git log"; the window title shows the
+  newest commit.
 
 
 --------------------------------------------------------------------------
@@ -1147,6 +1159,61 @@ Fixes (#45):
   change; otherwise it waits, then goes around through the next lane
   (oncoming too) once that is clear, one car at a time.
 
+#45 in more detail (from the Claude chat that made it):
+How the background traffic works:
+- CARLA's Traffic Manager drives the cars: lanes, lights, stop signs,
+  distance to the car ahead. It does NOT see props (cones, barriers,
+  debris) and never drives around anything, not even a parked truck.
+- AUTOSIM adds three things: (1) at intersections, cars wait at their
+  line while it is the AV's turn; (2) cars heading for a scene obstacle
+  are steered past it, change lanes, or wait and go around; (3) once a
+  second it checks for stuck, lost and idle cars and pedestrians.
+Facts found in CARLA 0.9.15's Traffic Manager source:
+- At a stop sign it lets ONE car into the intersection at a time (first
+  come, first served). If that car is frozen (e.g. by AUTOSIM), every
+  other car at that intersection waits too.
+- It deletes a car whose lane ends (dead end) - even a "hero" car.
+- Its lane offset only moves where the car steers; it still checks for
+  cars along the lane's centre. It can ignore ONE chosen actor
+  (collision_detection): used for the vehicle a car drives around.
+- get_all_actions (the Traffic Manager's planned path) is read from
+  another thread without a lock (could crash AUTOSIM): not used;
+  AUTOSIM follows the car's lane on the map instead.
+- cast_ray (line of sight) exists in 0.9.15: used to tell whether a
+  building hides a car from the AV's cameras.
+Also wrong before #45: the obstacle check looked straight ahead along
+the car's heading (35 m, 2 m wide), not along its lane, and ignored the
+obstacle's size.
+What a background car does at a scene obstacle now:
+- Obstacle beside its way (e.g. a cone at the curb): drives on.
+- Room in its own lane: moves over a little (0.5 m to spare), passes.
+- Another lane its way is free: changes lanes.
+- Otherwise: stops 8 m before it, waits 3 s, then goes around through
+  the next lane (oncoming too) - only if it is first in line, not at an
+  intersection, and that lane is clear 60 m past the obstacle; one car
+  at a time. 8 km/h until alongside, then 15 km/h; back in its lane 8 m
+  after it. Something coming before it is alongside: it pulls back in
+  and waits. Once alongside it drives on (no face-off).
+- No room at all (road closed both ways): it waits.
+A car standing still with no reason a driver would wait for:
+    20 s: the Traffic Manager plans it afresh (autopilot off / on);
+    40 s: lane change if a lane is free;
+    60 s+: moved to a free spot - only if both are out of the cameras'
+           sight. In sight it stays, and the terminal says so.
+  (#48 adds: the cars behind a car stuck for good go around it.)
+Console lines (#45):
+    A background car goes around a scene obstacle (cone) through the
+    next lane.
+    A background car has stood still for 60 s (no visible reason) in
+    sight of the AV; leaving it there (it is never removed in view).
+    A background car stuck for 60 s (...) out of the cameras' sight was
+    moved to a free spot, also out of sight.
+To tune: NPC_GO_AROUND_OBSTACLES = False turns going around off; raise
+NPC_OBSTACLE_CLEARANCE_METERS if cars brush past obstacles.
+Not changed: when the next scenario loads, all traffic is removed and
+spawned again (expected). With a CARLA older than 0.9.14 (no lane
+offset), cars only wait or change lanes at obstacles.
+
 #48 (round 4: crashes and a pile-up), causes found in CARLA 0.9.15's
 source and docs:
 - AUTOSIM ran CARLA free-running (asynchronous). CARLA's docs say the
@@ -1237,6 +1304,13 @@ Removed: CURB_SPOT_CHECK_AHEAD_METERS, CURB_SPOT_ENTRY_METERS,
   spot; background traffic (#45); with #48: going around a stuck car,
   untangling, collision reports, safe spawns, lock-step, pedestrians,
   quick pull-over from speed.
+- #45 added tests/test_background_traffic.py (9 tests; 76 -> 85 then):
+  queued cars never moved, a stuck car moved only out of sight, lost
+  cars replaced out of sight, a cone at the side / sticking into the
+  lane, a closed lane with oncoming traffic, one car at a time, a road
+  closed both ways, cross traffic not held while the AV is queued. The
+  fake CARLA got lane offsets, ignoring one chosen actor, real obstacle
+  sizes, line-of-sight rays and moving cars elsewhere.
 - tools/carla_selftest.py now also reports:
     * per pull-over: parallel parked or pulled in, distance to the curb
       (m and ft), how straight, closest moving / parked car, seconds
@@ -1274,6 +1348,12 @@ TODO / NEXT TIME
 [ ] A few pickups: does it stop right by the waiting person? Does the
     map route end at them?
 [ ] Any crash of the AV: copy the "COLLISION: ..." line (+ screenshot).
+[ ] Background traffic at scene obstacles (#45): construction lane
+    closed, blocked lane parked car, police blockage, debris, cone at
+    the roadside. Do cars pass / go around instead of piling up? Does a
+    cone at the curb leave them alone? Copy any "goes around" or "stood
+    still ... in sight" lines.
+[ ] Queues at red lights: no lane hopping, no car vanishing in view.
 [ ] python tools/carla_selftest.py -> send selftest_report.txt and the
     newest logs/console_*.txt.
 [ ] Open from before: reroute check (police_blockage); README Python
