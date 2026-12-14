@@ -285,6 +285,15 @@ DEFAULT_ROUTE_LENGTH_METERS: float = 400.0
 OBSTACLE_DETECTION_DISTANCE_METERS: float = 12.0
 OBSTACLE_LANE_HALF_WIDTH_METERS: float = 1.6
 
+# Pedestrians (AV mode): one in the car's path ahead -- or walking into it, who would be
+# there when the car gets there -- makes it brake to stop short of them (as hard as it
+# must: a person stepping out close in front gets a full stop) until they are across.
+PEDESTRIAN_LOOKAHEAD_SECONDS: float = 4.0     # how far ahead in time a crossing is foreseen
+PEDESTRIAN_CLEARANCE_METERS: float = 0.8      # room kept beside the car's sides
+PEDESTRIAN_TIME_MARGIN_SECONDS: float = 1.0   # before they step in / after they are across
+PEDESTRIAN_STOP_SHORT_METERS: float = 3.0     # stop this far from them
+AV_FULL_BRAKE_DECEL_MPS2: float = 6.0         # a firm stop (CARLA's cars manage ~8 at full brake)
+
 # When the operator tells a stopped AV to continue, obstacles within this
 # distance ahead count as "checked by the operator" and are no longer avoided.
 RESUME_CLEARS_OBSTACLES_WITHIN_METERS: float = 30.0
@@ -443,11 +452,19 @@ TRIP_END_SPOT_WINDOW_METERS: float = 40.0    # a new trip ends at the free curb 
 # 2 m steps of road (a fraction of a second); then it takes the longest route found.
 ROUTE_SEARCH_MAX_STEPS: int = 6000
 TRIP_ROOM_AFTER_END_METERS: float = 100.0    # ... and the road past a trip's end, where a curb spot is looked for
+# A trip's end (where the next passenger waits) is put at a free curb spot at least
+# this far past the intersection before it, where there is one: the car starts pulling
+# over for it only once past that intersection, and needs room to slow down and move
+# over to the curb.  (Right after an intersection it was often too close to stop at:
+# the car drove past the passenger to the next free spot.)
+TRIP_END_AFTER_INTERSECTION_METERS: float = 45.0
 
 # At the end of the route a passenger gets out on the curb side, walks to the
 # sidewalk and away, and disappears.  The route is complete once they are gone.
 DROP_OFF_PASSENGER_AT_ROUTE_END: bool = True
 PASSENGER_WALK_SPEED_MPS: float = 1.3
+PASSENGER_HURRY_SPEED_MPS: float = 1.8   # walking to their ride where it stops (away from where they waited)
+PASSENGER_MEETS_CAR_METERS: float = 10.0   # the car stops further than this from the waiting passenger: they walk to it
 PASSENGER_WALK_AWAY_METERS: float = 15.0
 PASSENGER_MAX_SIDEWALK_DISTANCE_METERS: float = 6.0   # farther than this: walk straight out instead
 PASSENGER_DOOR_OPEN_SECONDS: float = 3.0              # cars without opening doors skip this
@@ -758,6 +775,7 @@ NOTIFICATION_BANNER_SECONDS: float = 4.0     # 3-5 s per requirements
 ACTION_FEEDBACK_SECONDS: float = 3.0         # fading message (top-right of the Actions panel)
 MAP_DEFAULT_METERS_ACROSS: float = 300.0     # initial map zoom
 MAP_ZOOM_STEP: float = 1.5                   # factor per zoom click
+MAP_WHEEL_ZOOM_STEP: float = 1.2             # factor per notch of the mouse wheel (over the map)
 MAP_MIN_METERS_ACROSS: float = 40.0
 MAP_MAX_METERS_ACROSS: float = 3000.0
 

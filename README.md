@@ -18,11 +18,17 @@ AUTOSIM records what the operator did and when.
   top-down), speed, alerts, notification bell, decision prompts with answer
   buttons, vehicle status with detailed sensor view, map with route, GPS and
   routing tools (the map stays put while the car drives: drag it with the
-  mouse to look around, **Center** brings the car back into view; a car
+  mouse to look around, roll the mouse wheel over it to zoom in and out about
+  the point under the mouse, **Center** brings the car back into view; a car
   off the shown part is drawn at the edge, ringed), route progress, and
   action buttons (E-STOP, Pull Over,
   Manual Control, Resume AV, emergency and fleet services, talk to the
   passenger or to people outside, honk, hazard lights).
+* **Pop-up windows can be moved**: drag any of them (Detailed status, Who to
+  contact? / 911, Fleet services, the call window, Choose a route, the
+  notifications) by any part that is not a button, anywhere in the window.
+  One opened from another (911 -> the call) opens where the last one was put;
+  a new scenario starts with them back in their usual places.
 * **Scenario batteries in a CSV file.** Each row is one scenario. Any value
   you leave out (battery %, tire pressure, weather, ...) gets a sensible,
   optionally random, default.
@@ -99,8 +105,10 @@ whether it parallel parked or pulled in, how far from the curb and how
 straight it ended, how close it came to moving and to parked cars, and how
 long it stood in the street; lane changes (and any in / next to
 intersections); whether every turn ended in the matching lane; how far each
-pull-over went after Pull Over was pressed, and how close to the waiting
-passenger the AV stopped at each pickup; background cars that disappeared (or vanished or jumped while
+pull-over went after Pull Over was pressed, how close to the waiting
+passenger the AV stopped at each pickup and whether the passenger got to its
+door; how often the AV braked for a pedestrian and how close any came to the
+moving AV (and any pedestrian hit); background cars that disappeared (or vanished or jumped while
 the AV's cameras could see them), cars that stood still for over a minute and
 why (a queue or a red light is fine; no visible reason is stuck traffic);
 collisions between background cars (at most one per 10 minutes passes);
@@ -205,10 +213,25 @@ can be (`Route: 640 m instead of 800 m ...`). The self-test checks it
 
 **Pickups**: each next pickup is planned 150-300 m on, and the trip ends at
 the free curb spot nearest that point (within 40 m: not beside parked cars,
-in an intersection or on a curve). The passenger waits on the sidewalk
-there, and the AV pulls over at the free spot nearest them -- before or after,
-whichever is closer. The map draws the route to the passenger (the circle is
-where they wait), not the road the curb search looked at beyond it.
+in an intersection or on a curve, and preferably not just after an
+intersection, where the AV could not get to the curb in time). The passenger
+waits on the sidewalk there, and the AV pulls over at the free spot nearest
+them -- before or after, whichever is closer. If that spot is taken by the
+time it gets there and it stops further on, the passenger walks over to it
+along the sidewalk (as a person does when their ride stops a little further
+on); if the route changes on the way (a detour, or the way its lane goes when
+it could not get over for a turn), the passenger waits where the new route
+ends. The map draws the route to the passenger (the circle is where they
+wait), not the road the curb search looked at beyond it.
+
+**Pedestrians**: the AV watches where every pedestrian near its path is
+walking, not only those already in its lane. Someone who will be in its path
+when it gets there (stepping off the curb, crossing at a crosswalk, standing
+in the road) makes it brake to stop about 3 m short of them -- a full stop if
+they step out close in front, a gentle slow-down if they are further on -- and
+it waits until they are out of its path. Someone who will be across before it
+gets there, or who walks along the sidewalk, does not make it brake. Someone
+who stays in the road for 30 s makes it ask the operator.
 
 For even more traffic, raise the numbers in the scene's `"traffic"` line
 (Town10 has about 150 spawn points for cars).
@@ -339,7 +362,8 @@ AUTOSIM is under active development. Known limitations:
 
 * The autonomous driving uses CARLA's `BasicAgent`. It follows the route,
   stops for vehicles and red lights, and AUTOSIM adds stops for props and
-  pedestrians in the lane. It is not a production-grade planner.
+  for pedestrians in or walking into its path. It is not a production-grade
+  planner.
 * Hazard lights use CARLA's left and right blinker lights.
 * "Talk to passenger / externally" is a toggle (click to start, click again
   to stop) with scripted replies (text and/or pre-recorded audio). There is
