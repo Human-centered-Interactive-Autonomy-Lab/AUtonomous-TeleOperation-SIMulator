@@ -198,25 +198,14 @@ def _report_hazard(session) -> None:
     session.feedback("Hazard reported at the vehicle's location.")
 
 
-def _reroute_menu(session) -> Optional[str]:
-    session.record_action("reroute_menu")
-    return "reroute"
-
-
-def _reroute_to(index: int) -> Handler:
-    """index: an alternate route (0, 1, ...); -1 = turn around."""
-    def handler(session) -> None:
-        if index < 0:
-            session.record_action("reroute", alternate="turn_around")
-            session.perform_outcome("reroute:turnaround")
-            if not session.manual_control_active:
-                session.feedback("Turning around when the road is clear.")
-            return
-        session.record_action("reroute", alternate=index + 1)
-        session.perform_outcome("reroute:{}".format(index + 1))
-        if not session.manual_control_active:      # (refused while driving manually: that message stays)
-            session.feedback("Rerouting.")
-    return handler
+def _reroute(session) -> None:
+    """Reroute: click roads on the map to go by way of them (one point is enough), then Go
+    (on the map).  Pressed again: no new route."""
+    if session.route_edit is None:
+        session.record_action("reroute_menu")
+        session.start_route_edit()
+    else:
+        session.cancel_route_edit()
 
 
 def _detailed_status(session) -> str:
@@ -254,7 +243,7 @@ ACTIONS: List[Action] = [
     # --- end of scenario ----------------------------------------------------
     Action("end_supervision", "End supervision", "end", _end_supervision, "normal"),
     # --- map tools ----------------------------------------------------------
-    Action("reroute_menu", "Reroute", "map", _reroute_menu),
+    Action("reroute_menu", "Reroute", "map", _reroute, kind="toggle", is_on=lambda s: s.route_edit is not None),
     Action("report_hazard", "Report hazard", "map", _report_hazard),
     Action("send_location", "Send location", "map", _send_location),
     # --- status -------------------------------------------------------------
@@ -265,18 +254,6 @@ ACTIONS: List[Action] = [
 # =============================================================================
 # Dialogs (opened when a handler returns their name)
 # =============================================================================
-
-def _reroute_options(session) -> List[DialogOption]:
-    """The scene's alternate routes, or the next left / right turn; and always: turn around."""
-    routes = session.scenario.scene.alternate_routes
-    options = [DialogOption(route.label or "Alternate route {}".format(i + 1), _reroute_to(i))
-               for i, route in enumerate(routes)]
-    if not options:
-        options = [DialogOption("Detour via next left turn", _reroute_to(0)),
-                   DialogOption("Detour via next right turn", _reroute_to(1))]
-    options.append(DialogOption("Turn around", _reroute_to(-1)))
-    return options
-
 
 DIALOGS: Dict[str, Dialog] = {
     "contacts": Dialog("Who to contact?", [
@@ -300,13 +277,12 @@ DIALOGS: Dict[str, Dialog] = {
         DialogOption("Send location", _send_location),
         DialogOption("Close", _close),
     ]),
-    # Options filled in at run time from the scene's alternate routes.
-    "reroute": Dialog("Choose a route", []),
     # Drawn specially by the interface (full sensor list).
     "detailed_status": Dialog("Detailed status", []),    # closed with its X or Esc
 }
 
-DYNAMIC_DIALOG_OPTIONS: Dict[str, Callable] = {"reroute": _reroute_options}
+# Dialogs whose options are made at run time: name -> function(session) -> options.
+DYNAMIC_DIALOG_OPTIONS: Dict[str, Callable] = {}
 
 
 def actions_in_group(group: str, hidden: Optional[set] = None) -> List[Action]:

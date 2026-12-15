@@ -24,7 +24,7 @@ from autosim.messages import resolve_message
 from autosim.datalog import DataLogger
 from autosim.link import CommandLink, VideoLink
 from autosim.scenario import Alert, Scenario, parse_alert
-from autosim.simulation import DrivingMode, Simulation, VehicleState
+from autosim.simulation import DrivingMode, RoutePlan, Simulation, VehicleState
 from autosim.tasks import TaskContext, TaskScript, build_tasks
 
 METERS_PER_MILE = 1609.344
@@ -57,6 +57,17 @@ class Notification:
         self.actions = actions or []
         self.read = False
         self.handled = False
+
+
+class RouteEdit:
+    """Reroute pressed: the operator places points on the map (one is enough); the route
+    through them to the trip's end is shown, and used when they press Go."""
+
+    def __init__(self) -> None:
+        self.points: List[Tuple[float, float]] = []    # map x, y, in the order clicked
+        self.snap_m = 8.0                               # how far from a road a click may be
+        self.plan: Optional[RoutePlan] = None           # the route through them (None: no points yet)
+        self.planned_at = 0.0                           # wall clock (planned again now and then)
 
 
 class Feedback:
@@ -102,6 +113,7 @@ class ScenarioSession:
         self.call_muted = False
         self.talking_to = ""                               # who the operator is talking to
         self.end_requested = False
+        self.route_edit: Optional[RouteEdit] = None        # Reroute pressed: points being placed on the map
 
         self.route_complete = False                        # the current trip's passenger was dropped off
         self.route_completed_at: Optional[float] = None    # elapsed seconds, while waiting to drive on
@@ -165,6 +177,9 @@ class ScenarioSession:
             self.manual_seconds += dt
 
         self.vehicle_state = self.simulation.tick(dt)
+        edit = self.route_edit
+        if edit is not None and edit.points and now - edit.planned_at >= settings.REROUTE_REPLAN_SECONDS:
+            self._plan_route_edit()          # (the car moves on: the route from it changes)
         self._watch_vehicle()
         self._maybe_start_next_trip()
         self._call_tasks("on_tick", dt)
@@ -302,6 +317,83 @@ class ScenarioSession:
             index = -1 if argument == "turnaround" else (int(argument) - 1 if argument.isdigit() else 0)
             run(lambda: simulation.reroute(index) and simulation.resume_autonomy(obstacles_checked=False))
         # "stay_stopped" and "none" deliberately do nothing.
+
+    # ======================================================================
+    # Reroute: points on the map, then Go
+    # ======================================================================
+
+    def start_route_edit(self) -> None:
+        self.route_edit = RouteEdit()
+
+    def add_route_point(self, x: float, y: float, snap_m: float = 8.0) -> None:
+        """A click on the map: the route goes by way of the road there (after the points
+        before it)."""
+        edit = self.route_edit
+        if edit is None:
+            return
+        if len(edit.points) >= settings.REROUTE_MAX_POINTS:
+            self.feedback("At most {} points: press Go, or Undo.".format(settings.REROUTE_MAX_POINTS))
+            return
+        edit.points.append((x, y))
+        edit.snap_m = snap_m
+        self.record_action("reroute_point", number=len(edit.points), x=round(x, 1), y=round(y, 1))
+        self._plan_route_edit()
+
+    def undo_route_point(self) -> None:
+        edit = self.route_edit
+        if edit is None or not edit.points:
+            return
+        edit.points.pop()
+        self.record_action("reroute_undo", points=len(edit.points))
+        self._plan_route_edit()
+
+    def cancel_route_edit(self) -> None:
+        """The route stays as it was."""
+        if self.route_edit is not None:
+            self.record_action("reroute_cancel", points=len(self.route_edit.points))
+            self.route_edit = None
+
+    def confirm_route_edit(self) -> bool:
+        """Go: the car takes the route through the points (planned again from where it is
+        when the command arrives) and drives on.  False if there is no such route."""
+        edit = self.route_edit
+        if edit is None or not edit.points:
+            return False
+        self._plan_route_edit()
+        plan = edit.plan
+        if plan is None or not plan.ok:
+            return False
+        points, snap_m = list(edit.points), edit.snap_m
+        self.route_edit = None
+        self.record_action("reroute", via=[[round(x, 1), round(y, 1)] for x, y in points],
+                           length_m=round(plan.length_m), turn_around=plan.turn_around)
+        simulation = self.simulation
+
+        def reroute() -> None:
+            if not simulation.reroute_via(points, snap_m):
+                self.feedback("No route through your points from where the car is now.")
+                self.log("reroute_failed", via=[[round(x, 1), round(y, 1)] for x, y in points])
+                return
+            simulation.resume_autonomy(obstacles_checked=False)   # (ignored while driving manually)
+        self.send_vehicle_command("reroute", reroute)
+        if self.manual_control_active:
+            self.feedback("New route set: press Resume AV to drive it.")
+        else:
+            self.feedback("Rerouting through your point{}.".format("" if len(points) == 1 else "s"))
+        return True
+
+    def _plan_route_edit(self) -> None:
+        edit = self.route_edit
+        if edit is None:
+            return
+        edit.planned_at = time.monotonic()
+        if not edit.points:
+            edit.plan = None
+            return
+        try:
+            edit.plan = self.simulation.plan_route_via(edit.points, edit.snap_m)
+        except Exception as error:               # (the simulator lost its connection ...)
+            edit.plan = RoutePlan(False, message="Could not plan the route ({}).".format(error))
 
     def request_manual_control(self) -> bool:
         """Manual control is only allowed below the configured speed."""

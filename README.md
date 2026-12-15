@@ -24,8 +24,21 @@ AUTOSIM records what the operator did and when.
   action buttons (E-STOP, Pull Over,
   Manual Control, Resume AV, emergency and fleet services, talk to the
   passenger or to people outside, honk, hazard lights).
+* **Reroute by clicking the map**: press **Reroute** (on the map) and click a
+  road on the map to go by way of it -- one point is enough: the route from the
+  car through it to where the trip ends (the waiting passenger, or the
+  destination) is found by itself, the shortest way by road, and drawn in
+  orange. More points (numbered in the order clicked) pin down more of the way.
+  **Go** (at the bottom of the map) makes the car take it; **Undo** takes back
+  the last point; **Cancel**, Esc or Reroute again keeps the route as it was.
+  Dragging the map and the mouse wheel still move and zoom it meanwhile. The
+  trip still ends where it did. A point that is not on a road, or that cannot
+  be reached, is shown in red with the reason, and Go waits. A car standing
+  still turns around for a point behind it (when the road is wide enough and
+  that is much shorter); a moving car goes on and round the block. While the
+  operator drives manually, Go sets the route and Resume AV drives it.
 * **Pop-up windows can be moved**: drag any of them (Detailed status, Who to
-  contact? / 911, Fleet services, the call window, Choose a route, the
+  contact? / 911, Fleet services, the call window, the
   notifications) by any part that is not a button, anywhere in the window.
   One opened from another (911 -> the call) opens where the last one was put;
   a new scenario starts with them back in their usual places.
@@ -108,7 +121,9 @@ intersections); whether every turn ended in the matching lane; how far each
 pull-over went after Pull Over was pressed, how close to the waiting
 passenger the AV stopped at each pickup and whether the passenger got to its
 door; how often the AV braked for a pedestrian and how close any came to the
-moving AV (and any pedestrian hit); background cars that disappeared (or vanished or jumped while
+moving AV (and any pedestrian hit); a Reroute through a point on the map 60 s in (one
+click on a road off the route, then Go: whether a route through it is found that still
+ends where the trip ends, and whether the AV drives through the point); background cars that disappeared (or vanished or jumped while
 the AV's cameras could see them), cars that stood still for over a minute and
 why (a queue or a red light is fine; no visible reason is stuck traffic);
 collisions between background cars (at most one per 10 minutes passes);

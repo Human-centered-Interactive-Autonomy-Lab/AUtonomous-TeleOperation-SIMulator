@@ -13,7 +13,7 @@ from autosim.distributions import deterministic
 from autosim.link import CommandLink, VideoLink
 from autosim.scenario import load_scenarios
 from autosim.session import ScenarioSession
-from autosim.simulation import DrivingMode, OfflineSimulation
+from autosim.simulation import DrivingMode, OfflineSimulation, RoutePlan
 from conftest import EXAMPLE_BATTERY
 
 
@@ -51,6 +51,16 @@ class RecordingCar(OfflineSimulation):
 
     def reroute(self, alternate_index):
         self.received.append("reroute_{}".format(alternate_index))
+        return True
+
+    def plan_route_via(self, points, snap_m=8.0):
+        if any(y > 100.0 for _, y in points):                  # (off the roads, say)
+            return RoutePlan(False, message="Point {} is not on a road: click on a road.".format(len(points)))
+        line = [(0.0, 0.0)] + list(points) + [(500.0, 0.0)]
+        return RoutePlan(True, line, list(points), 900.0, "Through {} point(s): 0.6 mi.".format(len(points)))
+
+    def reroute_via(self, points, snap_m=8.0):
+        self.received.append("reroute_via {}".format(points))
         return True
 
 
@@ -127,17 +137,50 @@ def test_estop_after_pull_over_is_not_lost(clock):
     assert car.received == ["pull_over", "estop"]
 
 
-def test_reroute_menu_always_offers_detours_and_turning_around(clock):
+def test_reroute_places_points_and_go_sends_the_route(clock):
+    """Reroute opens no pop-up: it starts placing points on the map.  One is enough; the
+    route through it is shown; Go sends it (through the input delay) and drives on."""
+    session, car, _ = make(clock, input_delay=0.3)
+    reroute = actions.find_action("reroute_menu")
+    assert reroute.handler(session) is None and "reroute" not in actions.DIALOGS
+    assert reroute.is_on(session) and session.route_edit is not None
+    assert not session.confirm_route_edit(), "no point yet: nothing to go by"
+    session.add_route_point(120.0, 40.0, 8.0)
+    plan = session.route_edit.plan
+    assert plan.ok and plan.points == [(120.0, 40.0)]
+    assert session.confirm_route_edit()
+    assert session.route_edit is None and not reroute.is_on(session)
+    frames(session, clock, 0.1)
+    assert car.received == [], "after the input delay"
+    frames(session, clock, 0.4)
+    assert car.received == ["reroute_via [(120.0, 40.0)]", "resume"], car.received
+    assert session.counts["reroute_menu"] == session.counts["reroute_point"] == session.counts["reroute"] == 1
+
+
+def test_undo_cancel_and_a_point_off_the_roads(clock):
     session, car, _ = make(clock)
-    session.scenario.scene.alternate_routes = []
-    assert actions.find_action("reroute_menu").handler(session) == "reroute"
-    options = actions.DYNAMIC_DIALOG_OPTIONS["reroute"](session)
-    labels = [option.label for option in options]
-    assert labels == ["Detour via next left turn", "Detour via next right turn", "Turn around"], labels
-    options[1].handler(session)
-    options[2].handler(session)
+    press(session, "reroute_menu")
+    session.add_route_point(10.0, 20.0)
+    session.add_route_point(30.0, 500.0)                        # not on a road
+    assert not session.route_edit.plan.ok and "not on a road" in session.route_edit.plan.message
+    assert not session.confirm_route_edit()
+    session.undo_route_point()
+    assert session.route_edit.points == [(10.0, 20.0)] and session.route_edit.plan.ok
+    press(session, "reroute_menu")                              # pressed again: cancelled
+    assert session.route_edit is None
     frames(session, clock, 0.2)
-    assert car.received == ["reroute_1", "resume", "reroute_-1", "resume"], car.received
+    assert car.received == [] and session.counts["reroute_cancel"] == 1
+
+
+def test_go_while_driving_manually_sets_the_route_without_taking_the_wheel(clock):
+    session, car, _ = make(clock)
+    session.manual_control_active = True
+    press(session, "reroute_menu")
+    session.add_route_point(10.0, 20.0)
+    assert session.confirm_route_edit()
+    frames(session, clock, 0.1)
+    assert car.received[0].startswith("reroute_via")
+    assert any("Resume AV" in message.text for message in session.feedback_messages)
 
 
 def test_immediate_estop_cancels_commands_still_on_their_way(clock, monkeypatch):
