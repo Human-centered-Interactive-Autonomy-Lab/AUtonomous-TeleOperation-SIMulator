@@ -1359,3 +1359,316 @@ TODO / NEXT TIME
 [ ] Open from before: reroute check (police_blockage); README Python
     note; better "NOT CONNECTED" message.
 ==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-14
+Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
+Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
+Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged), Town10HD_Opt,
+       heavy traffic
+Pull requests: #48 to #53, all merged into main
+               #48 = the 12/12 background traffic work (merged today)
+               #49, #50 = the 12/12 work log
+               #51, #52, #53 = today's work
+==========================================================================
+
+SUMMARY
+-------
+Goal today: a mini map I can move and zoom myself, a route that ends
+where the trip ends, a passenger who is there when the car stops, pop-ups
+I can move out of the way, an AV that stops for people crossing, and a
+new Reroute where I pick the way on the map.
+Three rounds of: test in CARLA (heavy traffic, Town10) -> fix -> merge.
+
+Round 1 -> #51: the mini map slid left and right as the car drove and
+           could not be moved; the route on the map ran THROUGH the
+           destination (blue circle), round the block and back to it.
+Round 2 -> #52: wanted zoom with the mouse wheel; from the 2nd trip on,
+           the car passed the next passenger / got to the end and nobody
+           was there to get in; all pop-ups should be movable; the AV hit
+           a pedestrian walking across the street.
+Round 3 -> #53: Reroute redesign: no pop-up any more; click points on
+           the mini map (one is enough), then press Go to confirm.
+Also today: merged #48 (lock-step CARLA, no permanent pile-ups) and the
+12/12 work log (#49, #50); asked about GitHub branches (section 1) and
+the "failed to destroy actor" errors in the console (section 8).
+
+- Automated tests: 135 -> 171 (143 after #51, 158 after #52, 171 with
+  #53).
+NOTE: tested in the fake CARLA only; CARLA results came from my runs.
+#51 and #52 were run in CARLA today; #53 has not been run in CARLA yet,
+and tools/carla_selftest.py has not been run with any of today's work.
+
+
+--------------------------------------------------------------------------
+1. GITHUB: BRANCHES
+--------------------------------------------------------------------------
+- Why so many branches: every pull request needs its own branch (a named
+  copy of the code where a change waits until I approve it). main (what
+  my computers run after "git pull") only changes when I press Merge. A
+  branch is just a label on GitHub and takes almost no space; my
+  computers stay on main and never see the others.
+- 49 branches besides main are on GitHub; all are fully merged (nothing
+  is lost by deleting them; each PR page has a "Restore branch" button).
+  They pile up because the repository setting "Automatically delete head
+  branches" is off.
+- The other Claude session's extra 12/12 notes (branch
+  claude/sleepy-hawking-d5ss6r) went in as #50.
+- NOT done yet (my decision): delete the merged branches and turn on
+  "Automatically delete head branches".
+
+
+--------------------------------------------------------------------------
+2. MINI MAP: STAYS PUT, DRAG, CENTER, WHEEL ZOOM  (#51, #52)
+--------------------------------------------------------------------------
+Before: the map re-centred on the car every frame, so it slid left and
+right while the car drove, and it could not be moved with the mouse.
+Now:
+- The view is centred on the car when a scenario starts, then it no
+  longer follows the car.
+- Drag the map with the mouse to move it (#51). The buttons on the map
+  (Reroute, Report hazard, Send location, Center, +, -) still take their
+  own clicks.
+- New Center button: brings the car back into view. When the car is off
+  the shown part of the map it is drawn at the edge, ringed, and Center
+  turns yellow.
+- Mouse wheel over the map zooms in / out about the point under the
+  mouse; that point stays put (#52). Nothing zooms while the mouse is
+  over a pop-up. MAP_WHEEL_ZOOM_STEP = 1.2 per notch.
+- Logged: map_pan, map_center, map_zoom (by="wheel").
+
+
+--------------------------------------------------------------------------
+3. ROUTES NEVER PASS THEIR OWN END  (#51)
+--------------------------------------------------------------------------
+Cause: a route given as a length ("route": {"length_m": 800}) and every
+pickup and drop-off trip "follow the road, straight on at junctions".
+Town10's outer ring is only about 600 m round, so the 800 m heavy
+traffic route lapped it: the car passed the trip's end first and only
+got there the second time round (what the map showed).
+Now:
+- Still straight on at junctions, but where that leads back onto a
+  street the route already drove, the last junction before it takes
+  another way (a search, at most ROUTE_SEARCH_MAX_STEPS = 6000 steps of
+  2 m - a fraction of a second).
+- No route that long exists: it takes the longest one and the terminal
+  says e.g.
+    Route: 640 m instead of 800 m (the roads from here allow no longer
+    route that drives no street twice).
+- Trips also plan up to TRIP_ROOM_AFTER_END_METERS (100 m) past their end,
+  on streets not yet driven: that is where a curb spot past the end is
+  looked for. The trip end is never moved onto a street driven before.
+
+
+--------------------------------------------------------------------------
+4. PICKUP: THE PASSENGER IS WHERE THE CAR STOPS  (#52)
+--------------------------------------------------------------------------
+Causes:
+- When a route changed on the way (a detour, or a new route from the
+  lane it is in when it could not get over for a turn), the trip end
+  moved but the waiting passenger stayed at the old end: the car got
+  there and nobody was waiting.
+- Trip ends right after an intersection: the car only starts pulling
+  over once past the intersection, was too close to stop and went on to
+  the next free spot, past the passenger.
+Now:
+- A route change moves the trip end to a free curb spot AND the waiting
+  passenger with it. Terminal:
+    The route changed: the passenger now waits where it ends (N m ahead).
+- Trip ends are put at least TRIP_END_AFTER_INTERSECTION_METERS (45 m)
+  past the intersection before them, where there is such a spot.
+- The car still stops away from them (spot taken, ...): if more than
+  PASSENGER_MEETS_CAR_METERS (10 m) away, the passenger walks along the
+  sidewalk to the car (PASSENGER_HURRY_SPEED_MPS 1.8 m/s) and gets in.
+
+
+--------------------------------------------------------------------------
+5. ALL POP-UPS CAN BE MOVED  (#52)
+--------------------------------------------------------------------------
+- Detailed status (sensor view), Who to contact? / 911, Fleet services,
+  the call window, and the notification list and detail can all be
+  dragged anywhere in the window.
+- Grab any part of a pop-up that is not a button. Pop-ups always stay
+  inside the window.
+- A pop-up opened from another (911 -> the call window) opens where the
+  last one was. A new scenario puts them all back in their usual places.
+- (The "Choose a route" pop-up was movable too; #53 removed it.)
+
+
+--------------------------------------------------------------------------
+6. PEDESTRIANS: THE AV STOPS FOR PEOPLE CROSSING  (#52)
+--------------------------------------------------------------------------
+Cause: the AV only reacted to pedestrians ALREADY inside its lane, and
+only with a soft brake. Someone stepping off the curb a few car lengths
+ahead was hit. (In the fake world the old code hit the pedestrian in both
+new tests: 0.0 m clearance.)
+Now, every simulation step (AV mode):
+- From each pedestrian's position and walking speed across the route, it
+  works out who will be in its path when it gets there (up to
+  PEDESTRIAN_LOOKAHEAD_SECONDS = 4 s ahead, PEDESTRIAN_CLEARANCE_METERS
+  0.8 m beside the car, PEDESTRIAN_TIME_MARGIN_SECONDS 1 s before / after).
+- It brakes as hard as it needs to stop PEDESTRIAN_STOP_SHORT_METERS (3 m)
+  short of them: a full stop (AV_FULL_BRAKE_DECEL_MPS2 = 6 m/s^2) when
+  they step out close in front, a gentle slow-down when they are further
+  on. It waits until they are out of its path, then drives on.
+- People who will be across before the car gets there, or who walk along
+  the sidewalk, do not make it brake.
+- Terminal, once per pedestrian:
+    Pedestrian crossing 24 m ahead: slowing to stop short of them.
+    Pedestrian crossing 9 m ahead: full stop.
+    Pedestrian in the road 5 m ahead: full stop.
+  Seen working in CARLA today (24 m / 14 m / 9 m lines).
+
+
+--------------------------------------------------------------------------
+7. REROUTE BY CLICKING THE MAP  (#53)
+--------------------------------------------------------------------------
+What I asked for: no Reroute pop-up; press Reroute, put points on the mini
+map, and the car follows a route through them. One point is enough: the
+system finds the rest of the way. Press Go to confirm.
+How it works:
+- Press Reroute (it stays highlighted while placing points). The old
+  "Choose a route" pop-up (next left / right turn, Turn around) is gone.
+- Click a road on the map (a click, not a drag) -> numbered point. The
+  route goes from the car, through the points in the order clicked, to
+  where the trip ends (the waiting passenger or the destination). Each
+  stretch is the shortest way by road (CARLA's route planner); each point
+  is taken in whichever direction of its road gives the shorter route.
+- The route is drawn in ORANGE before it is used, and planned again every
+  2 s while the car keeps driving its old route.
+- Bar at the bottom of the map (instead of the GPS and scale): what to
+  do, the route length (e.g. "Through 1 point: 0.6 mi to the waiting
+  passenger."), or why a point is refused. A refused point is RED: not
+  on a road, or cannot be reached; then Go is greyed out.
+- Buttons: Go = use the route (through the usual input delay; the car
+  plans it again from where it is when the command arrives). Undo = take
+  away the last point. Cancel, Esc, or Reroute again = keep the old route.
+- Dragging and wheel zoom still work while placing points.
+- Up to REROUTE_MAX_POINTS (8) points. A click within REROUTE_SNAP_PIXELS
+  (14 px) of a road counts as on it.
+- The trip end never changes: the passenger stays where they wait.
+- Points behind the car: standing still on a two-way road wide enough,
+  it turns around (three-point turn) if that saves at least
+  REROUTE_TURN_AROUND_SAVES_METERS (150 m). Moving: it goes on and round
+  the block (no three-point turn at speed).
+- Driving manually: Go sets the route; Resume AV drives it.
+- Refused while the passenger gets in / out, after the trip is over, and
+  while turning around.
+- Not changed: decision answers with the "reroute" outcome (e.g. "Take
+  detour" at the police blockage) still take the scene's alternate
+  routes.
+- Terminal:
+    Rerouted through 1 point(s) of the operator's: 950 m to the
+    destination.
+    Reroute through 1 point(s) of the operator's: turning around first.
+- Logged: reroute_menu, reroute_point (x, y), reroute_undo,
+  reroute_cancel, reroute (via points, length_m, turn_around),
+  reroute_failed. Listed in docs/DATA.md.
+
+
+--------------------------------------------------------------------------
+8. CONSOLE: "ERROR: failed to destroy actor 831 : ... not found"
+--------------------------------------------------------------------------
+- Harmless. CARLA prints it and carries on; AUTOSIM keeps running.
+- Each background pedestrian is two things in CARLA: the person and an
+  invisible controller that makes them walk. When a car knocks a
+  pedestrian down, CARLA deletes the controller and leaves the person
+  lying in the road. AUTOSIM notices ("A background pedestrian was
+  knocked down by a vehicle; replacing it."), removes the person and
+  spawns a new one elsewhere - and in that cleanup also tries to delete
+  the controller that no longer exists -> the error.
+- It was a background car, not the AV: if the AV hits anything, the
+  terminal says "[carla] COLLISION: ..." and the AV stops.
+- A 2-line fix (only delete the controller if CARLA still has it) was
+  offered, NOT made yet.
+
+
+--------------------------------------------------------------------------
+9. SETTINGS (autosim/settings.py), changes today
+--------------------------------------------------------------------------
+New, routes (#51):
+         ROUTE_SEARCH_MAX_STEPS 6000, TRIP_ROOM_AFTER_END_METERS 100.
+New, map (#52):
+         MAP_WHEEL_ZOOM_STEP 1.2.
+New, pickups (#52):
+         TRIP_END_AFTER_INTERSECTION_METERS 45,
+         PASSENGER_HURRY_SPEED_MPS 1.8, PASSENGER_MEETS_CAR_METERS 10.
+New, pedestrians (#52):
+         PEDESTRIAN_LOOKAHEAD_SECONDS 4, PEDESTRIAN_CLEARANCE_METERS 0.8,
+         PEDESTRIAN_TIME_MARGIN_SECONDS 1, PEDESTRIAN_STOP_SHORT_METERS 3,
+         AV_FULL_BRAKE_DECEL_MPS2 6.
+New, reroute (#53):
+         REROUTE_MAX_POINTS 8, REROUTE_TURN_AROUND_SAVES_METERS 150,
+         REROUTE_SNAP_PIXELS 14, REROUTE_REPLAN_SECONDS 2.
+         Theme colour "map_preview" (the orange route) in each theme.
+(#48's settings, merged today, are listed in the 12/12 entry.)
+
+
+--------------------------------------------------------------------------
+10. TESTS AND SELF-TEST
+--------------------------------------------------------------------------
+- New test files:
+    tests/test_route_no_laps.py: a 730 m ring with a side street; the old
+      planner laps it, the new one takes the side street (#51).
+    tests/test_map_view.py: the real interface run headless; the map
+      does not follow the car, dragging, Center, + still zooms (#51).
+    tests/test_popups.py: dragging each kind of pop-up, kept on screen,
+      buttons still work, reopened in place; wheel zoom (#52).
+    tests/test_waypoint_reroute.py: planning through points on a ring of
+      one-way streets and on a two-way road (turn around when stopped,
+      round the block when moving) (#53).
+    tests/test_map_reroute.py: the Reroute map, headless: no pop-up,
+      click vs. drag, the orange route, Go / Undo / Cancel, Esc (#53).
+- Added to tests/test_realistic_driving.py (#52): a pedestrian stepping
+  out at 25 mph (walking and hurrying), pedestrians who should NOT cause
+  braking, a pedestrian standing in the lane, the passenger walking to
+  the car, the passenger moving with a new route.
+- tools/carla_selftest.py now also reports / checks:
+    * "Routes: N, passing their own end before getting there: M"
+      (check: no route passes its own end) (#51);
+    * braking for pedestrians and the closest any came to the moving AV
+      (check: no pedestrian hit) (#52);
+    * "every passenger gets to the AV's door (within 3 m)" - replaces
+      "stopped within 8 m of the waiting passenger" (still reported) (#52);
+    * 60 s in (--reroute-after), it reroutes through a road point 80-250 m
+      away that the route does not use, then checks: the route passes
+      the point and ends where the trip ends, and the AV drives through
+      the point (within 6 m) (#53).
+
+STILL REPORTED AT END OF DAY: nothing new. #53 (Reroute on the map) is
+merged but not yet tried in CARLA. The "failed to destroy actor" lines
+still print (harmless, see section 8).
+
+
+--------------------------------------------------------------------------
+TODO / NEXT TIME
+--------------------------------------------------------------------------
+[ ] git pull on each computer (main has #48 to #53). Restart CarlaUE4.
+[ ] Reroute: press it, click ONE road point off the route, check the
+    orange route and the bar, press Go. Does the car drive through the
+    point and still end at the passenger / destination?
+[ ] Reroute with several points; Undo; Cancel / Esc; a point off the
+    road (red, Go greyed out).
+[ ] Reroute while stopped with a point behind the car: does it turn
+    around? While moving: round the block?
+[ ] Reroute while driving manually, then Resume AV.
+[ ] Map: drag, wheel zoom, Center (yellow when the car is off the map).
+[ ] Several pickups in a row: is the passenger at the car every time?
+    Copy any "The route changed: the passenger now waits ..." lines.
+[ ] Pedestrians: does the AV stop for everyone crossing? Any
+    "[carla] COLLISION: ..." with a pedestrian -> copy it + screenshot.
+    Any needless hard stops for people on the sidewalk?
+[ ] Route on the map never passes the blue circle before getting there;
+    copy any "Route: N m instead of M m ..." lines.
+[ ] Pop-ups: move each one; do they stay where I put them?
+[ ] Background traffic with #48 (from the 12/12 TODO): "[carla]
+    Lock-step mode: ..." at the start, pedestrians walk, no pile-ups.
+[ ] python tools/carla_selftest.py -> send selftest_report.txt and the
+    newest logs/console_*.txt.
+[ ] Decide: delete the 49 merged branches on GitHub and turn on
+    "Automatically delete head branches"?
+[ ] Decide: the 2-line fix for the "failed to destroy actor" lines?
+[ ] Open from before: police_blockage "Take detour" check; README Python
+    note; better "NOT CONNECTED" message.
+==========================================================================
