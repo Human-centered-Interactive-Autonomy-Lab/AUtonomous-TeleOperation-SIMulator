@@ -42,7 +42,7 @@ You can write scenes by hand or make them with the scene editor
 | `route.destination` | `{"x":..,"y":..}`: the route is planned there with CARLA's route planner, **or**        |
 | `route.destination_spawn_point` | A spawn-point index as the destination, **or**                              |
 | `route.length_m`   | Follow the road for this many metres, going straight at junctions.                       |
-| `alternate_routes` | Routes offered by "Reroute" and the `reroute` outcome. Same fields as `route`, plus `label`. A route given by length turns left (1st alternate) or right (2nd) at the next junction. |
+| `alternate_routes` | Routes taken by the `reroute` outcome (an answer in the Decision panel; the Reroute button on the map lets the operator click a route instead). Same fields as `route`, plus `label`. A route given by length turns left (1st alternate) or right (2nd) at the next junction. |
 | `actors`           | Objects to place (below).                                                                 |
 | `triggers`         | Named positions used by `task_trigger` and task scripts.                                  |
 | `traffic`          | Number of background vehicles and pedestrians (driven by CARLA's traffic AI).            |

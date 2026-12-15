@@ -294,6 +294,14 @@ PEDESTRIAN_TIME_MARGIN_SECONDS: float = 1.0   # before they step in / after they
 PEDESTRIAN_STOP_SHORT_METERS: float = 3.0     # stop this far from them
 AV_FULL_BRAKE_DECEL_MPS2: float = 6.0         # a firm stop (CARLA's cars manage ~8 at full brake)
 
+# Reroute: the operator clicks points on the map (one is enough); the route goes through
+# them, in order, by the shortest roads, to where the trip ends (shown first; Go uses it).
+REROUTE_MAX_POINTS: int = 8
+REROUTE_TURN_AROUND_SAVES_METERS: float = 150.0   # a stopped car turns around for a point behind it
+                                                  # if that is this much shorter than going on
+REROUTE_SNAP_PIXELS: int = 14                     # a click this close to a road is on it
+REROUTE_REPLAN_SECONDS: float = 2.0               # the shown route is planned again from the car this often
+
 # When the operator tells a stopped AV to continue, obstacles within this
 # distance ahead count as "checked by the operator" and are no longer avoided.
 RESUME_CLEARS_OBSTACLES_WITHIN_METERS: float = 30.0
@@ -651,6 +659,7 @@ _THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
         "map_route":         (29, 78, 216),
         "map_ego":           (194, 65, 12),
         "map_hazard":        (185, 28, 28),
+        "map_preview":       (217, 119, 6),     # Reroute: the route through the operator's points
         "toast":             (17, 24, 39),
         "toast_text":        (255, 255, 255),
     },
@@ -684,6 +693,7 @@ _THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
         "map_route":         (96, 205, 255),
         "map_ego":           (250, 204, 21),
         "map_hazard":        (255, 140, 130),
+        "map_preview":       (255, 170, 60),
         "toast":             (20, 36, 60),
         "toast_text":        (255, 214, 102),
     },
@@ -717,6 +727,7 @@ _THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
         "map_route":         (29, 78, 216),
         "map_ego":           (194, 65, 12),
         "map_hazard":        (185, 28, 28),
+        "map_preview":       (217, 119, 6),     # Reroute: the route through the operator's points
         "toast":             (15, 23, 42),
         "toast_text":        (255, 255, 255),
     },
@@ -750,6 +761,7 @@ _THEMES: Dict[str, Dict[str, Tuple[int, int, int]]] = {
         "map_route":         (96, 205, 255),
         "map_ego":           (250, 204, 21),
         "map_hazard":        (252, 140, 140),
+        "map_preview":       (251, 191, 36),
         "toast":             (32, 38, 50),
         "toast_text":        (250, 190, 70),
     },

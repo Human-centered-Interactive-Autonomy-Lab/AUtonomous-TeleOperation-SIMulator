@@ -87,6 +87,25 @@ class VehicleState:
         }
 
 
+class RoutePlan:
+    """A route the operator is drawing on the map (Reroute, then points on the map, then
+    Go): from the car through their points, in order, to the trip's end -- by road, the
+    shortest way between them.  Shown on the map before it is used."""
+
+    def __init__(self, ok: bool, polyline: Sequence[Tuple[float, float]] = (),
+                 points: Sequence[Tuple[float, float]] = (), length_m: float = 0.0, message: str = "",
+                 turn_around: bool = False) -> None:
+        self.ok = ok                          # it can be driven (else ``message`` says why not)
+        self.polyline = list(polyline)        # the route, car to the trip's end (map x, y)
+        self.points = list(points)            # the operator's points, moved onto the road
+        self.length_m = length_m
+        self.message = message
+        self.turn_around = turn_around        # the car turns around first
+
+    def __repr__(self) -> str:
+        return "RoutePlan(ok={}, {:.0f} m, {!r})".format(self.ok, self.length_m, self.message)
+
+
 class CameraRequest:
     """Which camera to create and how big its images should be."""
 
@@ -172,6 +191,16 @@ class Simulation:
         """Detour: the scene's alternate route (0-based; without any, 0 = next left, 1 = next
         right turn); -1 = turn around.  False if it is not possible."""
         raise NotImplementedError
+
+    def plan_route_via(self, points: Sequence[Tuple[float, float]], snap_m: float = 8.0) -> RoutePlan:
+        """The route from the car through ``points`` (map x, y, in order; each on a road,
+        within ``snap_m``) to where the trip ends -- not used yet (see reroute_via)."""
+        return RoutePlan(False, message="Rerouting is not available.")
+
+    def reroute_via(self, points: Sequence[Tuple[float, float]], snap_m: float = 8.0) -> bool:
+        """Follow the route through ``points`` to where the trip ends (planned again from
+        where the car is now).  False if there is no such route."""
+        return False
 
     def start_next_trip(self, pickup_after_m: float, trip_length_m: float) -> bool:
         """After the route is complete: drive on ``pickup_after_m``, pick up a
@@ -290,6 +319,9 @@ class OfflineSimulation(Simulation):
 
     def reroute(self, alternate_index: int) -> bool:
         return False
+
+    def plan_route_via(self, points: Sequence[Tuple[float, float]], snap_m: float = 8.0) -> RoutePlan:
+        return RoutePlan(False, message="No simulator: the route cannot be changed.")
 
     def start_next_trip(self, pickup_after_m: float, trip_length_m: float) -> bool:
         return False

@@ -43,7 +43,7 @@ import numpy
 
 from autosim import parking, settings
 from autosim.scene import ActorSpec, Placement, RouteSpec, Scene
-from autosim.simulation import CameraRequest, DrivingMode, Simulation, VehicleState
+from autosim.simulation import CameraRequest, DrivingMode, RoutePlan, Simulation, VehicleState
 
 try:
     import carla
@@ -3518,6 +3518,163 @@ class CarlaSimulation(Simulation):
         print("[carla] The road ahead is closed; turning around for the detour.")
         return self._start_turn_around(spec, preferred)
 
+    # --- a route through the operator's points on the map (Reroute) -------------------
+
+    def plan_route_via(self, points: Sequence[Tuple[float, float]], snap_m: float = 8.0) -> RoutePlan:
+        return self._via_route(points, snap_m)[0]
+
+    def reroute_via(self, points: Sequence[Tuple[float, float]], snap_m: float = 8.0) -> bool:
+        plan, waypoints, trip_end = self._via_route(points, snap_m)
+        if not plan.ok:
+            print("[carla] Reroute through the operator's points: " + plan.message)
+            return False
+        if plan.turn_around:
+            print("[carla] Reroute through {} point(s) of the operator's: turning around first.".format(len(points)))
+            return self._start_turn_around(RouteSpec({}), "", via=(list(points), snap_m))
+        self._set_route(waypoints + self._room_after(waypoints[-1]), trip_end=trip_end)
+        print("[carla] Rerouted through {} point(s) of the operator's: {:.0f} m to {}.".format(
+            len(points), plan.length_m, self._trip_end_name()))
+        return True
+
+    def _trip_end_name(self) -> str:
+        return "the waiting passenger" if self.route_end_action == "pickup" else "the destination"
+
+    def _room_after(self, end) -> List[Any]:
+        """Road past a trip's end (TRIP_ROOM_AFTER_END_METERS), where a free curb spot past
+        it is looked for."""
+        more, _ = self._road_route(end, settings.TRIP_ROOM_AFTER_END_METERS, clear_of_junctions=False,
+                                   best_effort=True)
+        return more[1:]
+
+    def _via_route(self, points: Sequence[Tuple[float, float]], snap_m: float,
+                   allow_turn_around: bool = True) -> Tuple[RoutePlan, List[Any], int]:
+        """(the plan, its waypoints from the car to the trip's end, the index of that end):
+        from the car through each of ``points`` in order, then to where the trip ends --
+        each stretch the shortest way by road (CARLA's route planner).  Each point is on
+        the road nearest it, in whichever direction makes the whole route shortest.  A car
+        that is (nearly) stopped turns around first if a point is behind it and that is
+        REROUTE_TURN_AROUND_SAVES_METERS shorter than going on (and round the block)."""
+        def fail(message: str) -> Tuple[RoutePlan, List[Any], int]:
+            return RoutePlan(False, message=message), [], 0
+        if self.ego is None or self.route is None or self.map is None:
+            return fail("There is no route to change right now.")
+        if self.mode in (DrivingMode.DROPPING_OFF, DrivingMode.PICKING_UP):
+            return fail("Wait until the passenger is {} the car.".format(
+                "out of" if self.mode == DrivingMode.DROPPING_OFF else "in"))
+        if self.mode == DrivingMode.ROUTE_COMPLETE:
+            return fail("The trip is over: there is no route to change.")
+        if self._turnaround is not None:
+            return fail("The car is turning around: wait until it has turned.")
+        if not points:
+            return fail("Click a road on the map to go by way of it.")
+        if len(points) > settings.REROUTE_MAX_POINTS:
+            return fail("At most {} points.".format(settings.REROUTE_MAX_POINTS))
+        layers = []
+        for number, (x, y) in enumerate(points, 1):
+            options = self._roads_at(x, y, snap_m)
+            if not options:
+                return fail("Point {} is not on a road: click on a road.".format(number))
+            layers.append(options)
+        trip_end = self.route.waypoints[self.route.index_at(self.destination_m)]
+        layers.append([trip_end])
+        start = self._ego_waypoint()
+        if start is None:
+            return fail("The car is not on a road.")
+        starts = [(start, False)]
+        stopped = self.state.speed_mps < 1.0
+        turnable = not start.is_junction and not isinstance(self._turn_around_room(start), str)
+        if allow_turn_around and stopped and turnable:
+            starts.append((self._turn_around_room(start)[2], True))
+        best, unreachable = None, 0
+        for origin, turning in starts:
+            found = self._shortest_via(origin, layers)
+            if isinstance(found, int):
+                unreachable = max(unreachable, found)
+                continue
+            length, waypoints, marks = found
+            cost = length + (settings.REROUTE_TURN_AROUND_SAVES_METERS if turning else 0.0)
+            if best is None or cost < best[0]:
+                best = (cost, length, waypoints, marks, turning)
+        if best is None:
+            where = "from the car" if unreachable == 0 else "from point {}".format(unreachable)
+            what = "Point {}".format(unreachable + 1) if unreachable < len(points) else \
+                "The way to {}".format(self._trip_end_name())
+            hint = " (stopped, the car could turn around for it)" if allow_turn_around and not stopped and \
+                turnable else ""
+            return fail("{} cannot be reached by road {}{}.".format(what, where, hint))
+        _, length, waypoints, marks, turning = best
+        snapped = [(waypoints[m].transform.location.x, waypoints[m].transform.location.y) for m in marks[:-1]]
+        polyline = [(w.transform.location.x, w.transform.location.y) for w in waypoints]
+        message = "Through {} point{}: {:.1f} mi to {}{}.".format(
+            len(points), "" if len(points) == 1 else "s", length / 1609.344, self._trip_end_name(),
+            ", turning around first" if turning else "")
+        return RoutePlan(True, polyline, snapped, length, message, turning), waypoints, marks[-1]
+
+    def _roads_at(self, x: float, y: float, snap_m: float) -> List[Any]:
+        """The lane centres a point on the map stands for: the driving lane nearest it (if
+        within ``snap_m`` of the road) and the nearest lane going the other way."""
+        spot = carla.Location(x, y, self.ego.get_location().z)
+        near = self.map.get_waypoint(spot, project_to_road=True, lane_type=carla.LaneType.Driving)
+        if near is None:
+            return []
+        location = near.transform.location
+        if math.hypot(location.x - x, location.y - y) > snap_m + near.lane_width / 2.0:
+            return []
+        options = [near]
+        for lanes in range(1, 7):
+            lane = _lanes_over(near, -lanes, driving_only=True)
+            if lane is None:
+                break
+            if (lane.lane_id > 0) != (near.lane_id > 0):
+                options.append(lane)
+                break
+        return options
+
+    def _shortest_via(self, origin, layers: List[List[Any]]) -> Any:
+        """The shortest route from ``origin`` through one waypoint of each layer in turn:
+        (metres, waypoints, the index in them where each layer was reached) -- or, if a
+        layer cannot be reached at all, its number (0 = the first)."""
+        paths = [(0.0, [origin], [], origin)]           # (metres, waypoints, marks, at)
+        for depth, options in enumerate(layers):
+            reached = []
+            for target in options:
+                best = None
+                for length, path, marks, at in paths:
+                    piece = self._road_leg(at, target)
+                    if piece is None:
+                        continue
+                    joined = path + (piece[1:] if piece[0].transform.location.distance(
+                        path[-1].transform.location) < 1.0 else piece)
+                    total = length + _path_length(piece)
+                    if best is None or total < best[0]:
+                        best = (total, joined, marks + [len(joined) - 1], target)
+                if best is not None:
+                    reached.append(best)
+            if not reached:
+                return depth
+            paths = reached
+        length, waypoints, marks, _ = min(paths, key=lambda path: path[0])
+        return length, waypoints, marks
+
+    def _road_leg(self, start, end) -> Optional[List[Any]]:
+        """Waypoints the shortest way by road from ``start`` to ``end`` (CARLA's route
+        planner), or None if there is no way."""
+        a, b = start.transform.location, end.transform.location
+        if math.hypot(a.x - b.x, a.y - b.y) < ROUTE_STEP_METERS and \
+                (start.lane_id > 0) == (end.lane_id > 0) and start.road_id == end.road_id:
+            return [start]                          # (already there)
+        try:
+            plan = self._route_planner().trace_route(a, b)
+        except Exception:                           # (the planner: no path)
+            return None
+        waypoints = [waypoint for waypoint, _ in plan]
+        if not waypoints:
+            return None
+        last = waypoints[-1].transform.location
+        if math.hypot(last.x - b.x, last.y - b.y) > 8.0:
+            return None
+        return waypoints
+
     def _turn_route(self, start, spec: RouteSpec, turn: str) -> Tuple[List[Any], int]:
         """(route, lanes over from ``start``'s lane) that really takes ``turn`` at the first
         intersection.  In Town10 a left turn is usually made only from the left lane (and a
@@ -3535,13 +3692,17 @@ class CarlaSimulation(Simulation):
                 return waypoints, lanes
         return self._plan_route(start, spec, turn_at_first_junction=turn), 0
 
-    def _set_route(self, waypoints: List[Any]) -> None:
+    def _set_route(self, waypoints: List[Any], trip_end: Optional[int] = None) -> None:
+        """Follow ``waypoints`` from here.  ``trip_end``: the index of the waypoint where the
+        trip ends (a route through the operator's points: it still ends where it did)."""
         self.route = _Route(waypoints, self.state.route_traveled_m)
+        if trip_end is not None:
+            self.route.destination_m = self.route.cumulative[min(trip_end, len(waypoints) - 1)]
         self._extend_route_past_junction()
         self.route_index = 0
         self.lane_return_at_m = None
         self._follow_route_lane()
-        if self._curb_trip:
+        if self._curb_trip and trip_end is None:
             # A detour, or the way the car's lane goes when it could not get into a turn's
             # lane: the trip now ends somewhere else -- at a free curb spot there, and a
             # passenger waiting for the car waits there too.  (They used to stay where the
@@ -3571,34 +3732,49 @@ class CarlaSimulation(Simulation):
 
     # --- turning around (three-point turn) ----------------------------------
 
-    def _start_turn_around(self, spec: RouteSpec, turn: str) -> bool:
-        here = self._ego_waypoint()
-        if here is None:
-            return False
-        ours, lanes, far = here.lane_id > 0, -1, None
+    def _turn_around_room(self, here) -> Any:
+        """Where the car can turn around from ``here``: (left road edge, right road edge --
+        metres from ``here``'s lane centre, + = right --, the nearest lane the other way);
+        else why not: "one-way" or "narrow"."""
+        ours, lanes, far, first = here.lane_id > 0, -1, None, None
         while lanes >= -8:                           # lanes to our left, up to the far side of the road
             lane = _lanes_over(here, lanes, driving_only=True)
             if lane is None:
                 break
             if (lane.lane_id > 0) != ours:
-                far = (lanes, lane)
+                far, first = (lanes, lane), first or lane
             lanes -= 1
         if far is None:
-            print("[carla] No lane in the other direction here: cannot turn around.")
-            self.soft_stop("Cannot turn around here (one-way road): use Manual Control")
-            return False
+            return "one-way"
         _, near_right = _rightmost_lane(here)
         right_lane = _lanes_over(here, near_right, driving_only=True) or here
         left_edge = far[0] * far[1].lane_width - far[1].lane_width / 2.0      # lateral, from our lane's centre
         right_edge = near_right * here.lane_width + right_lane.lane_width / 2.0
         if right_edge - left_edge < 6.0:
+            return "narrow"
+        return left_edge, right_edge, first
+
+    def _start_turn_around(self, spec: RouteSpec, turn: str,
+                           via: Optional[Tuple[List[Tuple[float, float]], float]] = None) -> bool:
+        """A three-point turn, then the detour ``spec`` / ``turn`` -- or the route through the
+        operator's points ``via`` (points, snap metres)."""
+        here = self._ego_waypoint()
+        if here is None:
+            return False
+        room = self._turn_around_room(here)
+        if room == "one-way":
+            print("[carla] No lane in the other direction here: cannot turn around.")
+            self.soft_stop("Cannot turn around here (one-way road): use Manual Control")
+            return False
+        if room == "narrow":
             self.soft_stop("Road too narrow to turn around here: use Manual Control")
             return False
+        left_edge, right_edge, _ = room
         transform = here.transform
         self._turnaround = {"origin": transform.location, "right": transform.get_right_vector(),
                             "left_edge": left_edge, "right_edge": right_edge, "phase": "wait",
                             "next": "forward", "turned": 0.0, "yaw": self.ego.get_transform().rotation.yaw,
-                            "since": time.monotonic(), "moves": 0, "spec": spec, "turn": turn}
+                            "since": time.monotonic(), "moves": 0, "spec": spec, "turn": turn, "via": via}
         self.mode = DrivingMode.AUTONOMOUS
         print("[carla] Turning around (road {:.1f} m wide).".format(right_edge - left_edge))
         return True
@@ -3689,6 +3865,16 @@ class CarlaSimulation(Simulation):
 
     def _finish_turn_around(self):
         turn, self._turnaround = self._turnaround, None
+        if turn.get("via") is not None:
+            points, snap_m = turn["via"]
+            plan, waypoints, trip_end = self._via_route(points, snap_m, allow_turn_around=False)
+            if plan.ok:
+                self._set_route(waypoints + self._room_after(waypoints[-1]), trip_end=trip_end)
+                print("[carla] Turned around; following the route through the operator's points.")
+                return self.agent.run_step()
+            print("[carla] Turned around, but no route through the operator's points from here: " + plan.message)
+            self.soft_stop("No route through your points from here")
+            return carla.VehicleControl(throttle=0.0, brake=1.0)
         start = self._ego_waypoint()
         waypoints, lanes = self._turn_route(start, turn["spec"], turn["turn"])
         self._set_route(waypoints)
@@ -5791,6 +5977,10 @@ def _choose_way(waypoint, options: List[Any], turn: str = "", exit_yaw: Optional
         return min(ways, key=lambda way: (abs(_lanes_to_left(way[2]) - place), abs(way[3] - aim)))
     place = _rightmost_lane(waypoint)[1]    # straight on / a right turn: counted from the right
     return min(ways, key=lambda way: (abs(_rightmost_lane(way[2])[1] - place), abs(way[3] - aim)))
+
+
+def _path_length(waypoints: List[Any]) -> float:
+    return sum(a.transform.location.distance(b.transform.location) for a, b in zip(waypoints, waypoints[1:]))
 
 
 def _road_key(waypoint) -> Any:

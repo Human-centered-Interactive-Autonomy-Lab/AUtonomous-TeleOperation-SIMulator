@@ -16,6 +16,9 @@ and measures what matters for realism:
     any came to the moving AV,
   * routes: whether any route passes its own end (the map's circle) and comes back to
     it later (e.g. by going round a block),
+  * Reroute through a point on the map (as the operator does it: one click on a road off
+    the route, then Go): whether CARLA's route planner finds a route through it that still
+    ends where the trip ends, and whether the AV then drives through that point,
   * background cars that disappeared (CARLA deleting them), and any that vanished or
     jumped elsewhere while the AV's cameras could see them,
   * background cars standing still for a long time, and why (a queue or a red light is
@@ -53,6 +56,8 @@ def main() -> int:
     parser.add_argument("--scenario", default="", help="scenario_id (default: the first one)")
     parser.add_argument("--minutes", type=float, default=6.0)
     parser.add_argument("--pull-over-every", type=float, default=45.0, help="seconds between Pull Over presses")
+    parser.add_argument("--reroute-after", type=float, default=60.0,
+                        help="seconds before rerouting through a point on the map (0: never)")
     parser.add_argument("--host", default=settings.CARLA_HOST)
     parser.add_argument("--port", type=int, default=settings.CARLA_PORT)
     parser.add_argument("--report", default=os.path.join(ROOT, "selftest_report.txt"))
@@ -115,6 +120,8 @@ def main() -> int:
     routes = {}                      # each trip's end (rounded map point) -> does its route pass it first?
     last_mode = None
     route_m_at = []
+    next_reroute = start + options.reroute_after if options.reroute_after > 0 else None
+    reroute = None                   # the reroute through a map point: what happened
     tick = 1.0 / 20.0
     last = time.monotonic()
     while time.monotonic() < end:
@@ -200,6 +207,18 @@ def main() -> int:
                 if sim.mode in (DrivingMode.PULLED_OVER, DrivingMode.HOLDING):
                     time.sleep(1.0)
                     sim.resume_autonomy()
+        # Reroute through a point on the map, once; then: does the AV drive through it?
+        if next_reroute is not None and now >= next_reroute and sim.mode == DrivingMode.AUTONOMOUS and \
+                sim.route is not None and not sim.route_finishing:
+            next_reroute = None
+            reroute = _reroute_through_a_map_point(sim, carla)
+            if reroute is not None:
+                say("{:.0f}s rerouted through ({:.0f}, {:.0f}): {}".format(
+                    now - start, reroute["point"][0], reroute["point"][1], reroute["message"]))
+        if reroute is not None and reroute["applied"]:
+            point = reroute["point"]
+            ego = sim.ego.get_location()
+            reroute["closest"] = min(reroute["closest"], math.hypot(ego.x - point[0], ego.y - point[1]))
         # Routes: a new trip end -> does the route get there without passing it first?
         if sim.route is not None:
             end_x, end_y = sim.route.locations[sim.route.index_at(sim.destination_m)]
@@ -313,6 +332,14 @@ def main() -> int:
         "{:.1f} m".format(yields, closest_pedestrian))
     say("Routes: {}, passing their own end before getting there: {}".format(
         len(routes), sum(1 for passes in routes.values() if passes)))
+    if reroute is None:
+        say("Reroute through a map point: not tried{}".format(
+            "" if options.reroute_after <= 0 else " (no road point off the route that could be reached)"))
+    else:
+        say("Reroute through a map point: planned {} ({:.0f} m), passes the point {}, keeps the trip's end {}; "
+            "the AV came within {:.1f} m of it".format(
+                "yes" if reroute["applied"] else "NO", reroute["length_m"], "yes" if reroute["passes"] else "NO",
+                "yes" if reroute["same_end"] else "NO", reroute["closest"]))
     say("Lane changes in / next to an intersection: {}".format(len(lane_changes_near_junction)))
     for entry in lane_changes_near_junction[:10]:
         say("   " + entry)
@@ -349,6 +376,10 @@ def main() -> int:
         ("every passenger gets to the AV's door to get in (within 3 m)", all(m <= 3.0 for m in boarded_at)),
         ("no pedestrian hit", not any("walker" in entry or "pedestrian" in entry for entry in collision_log)),
         ("no route passes its own end before getting there", not any(routes.values())),
+        ("Reroute: a route through the map point, ending where the trip ends",
+         reroute is None or (reroute["applied"] and reroute["passes"] and reroute["same_end"])),
+        ("Reroute: the AV drove through the map point (within 6 m)",
+         reroute is None or not reroute["applied"] or reroute["closest"] <= 6.0),
         ("no background cars disappeared", lost == 0),
         ("no background car vanished or jumped in sight of the AV", not in_view),
         ("no background car stuck over 60 s", not stuck),
@@ -361,6 +392,34 @@ def main() -> int:
         handle.write("\n".join(lines) + "\n")
     print("\nReport written to {}".format(options.report))
     return 0 if all(ok for _, ok in checks) else 1
+
+
+def _reroute_through_a_map_point(sim, carla):
+    """Like the operator: Reroute, one click on a road 80-250 m away that the route does
+    not use, Go.  What happened, or None if no such point could be reached."""
+    import random
+    ego = sim.ego.get_location()
+    end = sim.route.locations[sim.route.index_at(sim.destination_m)]
+    route = sim.route.locations[::5]
+    candidates = [w for w in sim.map.generate_waypoints(10.0)
+                  if w.lane_type == carla.LaneType.Driving and not w.is_junction
+                  and 80.0 < w.transform.location.distance(ego) < 250.0
+                  and min(math.hypot(w.transform.location.x - x, w.transform.location.y - y) for x, y in route) > 30.0]
+    random.Random(1).shuffle(candidates)
+    for waypoint in candidates[:12]:
+        point = (waypoint.transform.location.x, waypoint.transform.location.y)
+        plan = sim.plan_route_via([point], 8.0)
+        if not plan.ok:
+            continue
+        passes = min(math.hypot(x - point[0], y - point[1]) for x, y in plan.polyline) < 6.0
+        applied = sim.reroute_via([point], 8.0)
+        if applied:
+            sim.resume_autonomy(obstacles_checked=False)
+        now_end = sim.route.locations[sim.route.index_at(sim.destination_m)]
+        return {"point": point, "message": plan.message, "length_m": plan.length_m, "passes": passes,
+                "applied": applied, "same_end": math.hypot(now_end[0] - end[0], now_end[1] - end[1]) < 3.0,
+                "closest": 99.0}
+    return None
 
 
 def _passes_its_end(route, destination_m: float) -> bool:
