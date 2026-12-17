@@ -239,3 +239,24 @@ def test_a_point_ahead_on_the_way_keeps_the_trip(fake_carla_module):
     assert plan.ok and abs(plan.length_m - 400.0) < 6.0, plan
     assert sim.reroute_via([(200.0, 6.0)], 8.0)
     assert abs(sim.destination_m - sim.state.route_traveled_m - 400.0) < 6.0
+
+
+def test_a_new_way_during_a_pickup_still_ends_where_the_passenger_waits():
+    """The AV cannot get into the lane for the right turn into X (traffic): it goes straight
+    on, the way its lane goes -- and then round the ring and back into X, to where the
+    passenger waits.  The trip's end does not move; the passenger stays."""
+    sim, r, end = ring_trip()
+    passenger = types.SimpleNamespace(id=9001, type_id="walker.pedestrian.0003")
+    sim._curb_trip = True
+    sim.pickup = {"walker": passenger, "boarding": False}
+    sim._spawn_waiting_passenger = lambda look="": pytest.fail("the waiting passenger was replaced")
+    straight = [r.a.waypoint(i) for i in range(10, len(r.a.points))]
+    lane = r.a.successors[0]                                  # straight on through the junction
+    while len(straight) < 150:
+        straight += [lane.waypoint(i) for i in range(len(lane.points))]
+        lane = lane.successors[0]
+    sc.CarlaSimulation._set_route(sim, straight)
+    assert named(sim.route.waypoints[:sim.route.index_at(sim.destination_m) + 1]) == ["A", "A2", "B", "C", "D", "A", "X"]
+    here = trip_end(sim)
+    assert math.hypot(here.x - end.x, here.y - end.y) < 2.5, "the trip still ends where the passenger waits"
+    assert sim.pickup["walker"] is passenger and sim.passengers_moved == 0

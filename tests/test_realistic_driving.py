@@ -877,9 +877,10 @@ def next_pickup(clock, row):
     sim._waiting_spot = sidewalk
     walkers = []
 
-    def spawn():
+    def spawn(look=""):
         spot, _ = sidewalk(sim.destination_m)
         walkers.append(WaitingPassenger(spot.x, spot.y))
+        walkers[-1].look = look
         sim.pickup = {"walker": walkers[-1], "boarding": False}
     sim._spawn_waiting_passenger = spawn
     assert sc.CarlaSimulation.start_next_trip(sim, 200.0, 300.0)
@@ -918,17 +919,40 @@ def test_the_passenger_walks_to_the_car_when_their_spot_is_taken(fake_carla_modu
     assert sim.state.trip_leg == "destination"
 
 
-def test_a_new_route_while_the_passenger_waits_moves_them_to_its_end(fake_carla_module):
-    """A detour (or the way the AV's lane goes when it cannot get into a turn's lane) ends
-    the trip somewhere else: the waiting passenger waits there now, at a free curb spot."""
+def test_a_new_route_while_the_passenger_waits_still_ends_at_them(fake_carla_module):
+    """A new way during a pickup (a detour, or the way the AV's lane goes when it cannot get
+    into a turn's lane) still ends where the passenger waits: they stay there, and nobody
+    new appears.  (The trip used to end wherever the new way ended: the waiting passenger
+    vanished and a stranger was put there.)"""
     clock = fake_carla_module
     row = [x for x in range(30, 600, 7) if not 194 < x < 206 and not 344 < x < 356]
     sim, world, ego, walkers = next_pickup(clock, row)
     first = walkers[0]
+    end_x = sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x
     sc.CarlaSimulation._set_route(sim, [Waypoint(-2, x) for x in range(0, 352, 2)])
-    assert not first.is_alive and len(walkers) == 2, "moved to the new end"
-    assert abs(walkers[1].loc.x - sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x) < 2.0
-    assert 344 < walkers[1].loc.x < 356, walkers[1].loc.x
+    assert first.is_alive and len(walkers) == 1 and sim.pickup["walker"] is first, "the same passenger, still there"
+    assert abs(sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x - end_x) < 2.5
+    assert sim.passengers_moved == 0
+    for _ in range(int(90 / DT)):
+        run(sim, world, ego, clock, DT)
+        sim._update_pickup()
+        first.step(DT)
+        if sim.mode == DrivingMode.PICKING_UP:
+            break
+    assert sim.mode == DrivingMode.PICKING_UP, (sim.mode, sim.stop_reason)
+    assert abs(ego.loc.x - first.loc.x) < 4.0, ("stopped by the waiting passenger", ego.loc.x, first.loc.x)
+
+
+def test_no_road_back_to_the_passenger_they_wait_at_the_new_end_looking_the_same(fake_carla_module):
+    """Only where no road leads back to where the passenger waits does the trip end
+    somewhere else; the passenger waiting there looks the same (not a stranger)."""
+    clock = fake_carla_module
+    row = [x for x in range(30, 600, 7) if not 194 < x < 206 and not 120 < x < 136]
+    sim, world, ego, walkers = next_pickup(clock, row)
+    sim._road_leg = lambda start, end: None
+    sc.CarlaSimulation._set_route(sim, [Waypoint(-2, x) for x in range(0, 152, 2)])
+    assert not walkers[0].is_alive and len(walkers) == 2 and walkers[1].look == walkers[0].type_id
+    assert sim.passengers_moved == 1
 
 
 class CrossingPedestrian:

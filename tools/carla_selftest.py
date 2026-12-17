@@ -10,8 +10,9 @@ and measures what matters for realism:
   * lane changes: how many, and any in or right next to intersections,
   * turns: whether the car came out of each turn in the matching lane (right lane ->
     right lane, left lane -> left lane),
-  * pickups: how far from the waiting passenger the AV stopped, and whether the passenger
-    got to its door to get in (they walk over when it stops further on),
+  * pickups: how far from the waiting passenger the AV stopped, whether the passenger
+    got to its door to get in (they walk over when it stops further on), and that the
+    one waiting is the one picked up (a route change never puts someone new elsewhere),
   * pedestrians: how often the AV braked for one crossing / in the road, and how close
     any came to the moving AV,
   * routes: whether any route passes its own end (the map's circle) and comes back to
@@ -115,6 +116,7 @@ def main() -> int:
     pickups = []                     # metres from the waiting passenger where the AV stopped for them
     boarded_at = []                  # metres from the AV the passenger was when they got in
     boarding_gap = None
+    waiting_id, replaced = None, 0   # the passenger waiting for the AV; ... put somewhere else as someone new
     yields, yielding_to = 0, None    # the AV braking for a pedestrian (crossing / in the road)
     closest_pedestrian = 99.0        # metres from the moving AV's outline
     routes = {}                      # each trip's end (rounded map point) -> does its route pass it first?
@@ -230,6 +232,9 @@ def main() -> int:
             if pickup is not None:
                 pickups.append(pickup["walker"].get_location().distance(sim.ego.get_location()))
         pickup = getattr(sim, "pickup", None)
+        if pickup is not None and waiting_id is not None and pickup["walker"].id != waiting_id:
+            replaced += 1                              # (the one waiting vanished; another one appeared)
+        waiting_id = pickup["walker"].id if pickup is not None else None
         if pickup is not None and pickup.get("boarding"):
             try:
                 boarding_gap = pickup["walker"].get_location().distance(sim.ego.get_location())
@@ -328,6 +333,8 @@ def main() -> int:
         "{} of {}".format(len(pickups), sum(1 for m in pickups if m <= 8.0),
                           "  (" + ", ".join("{:.0f} m".format(m) for m in pickups) + ")" if pickups else "",
                           sum(1 for m in boarded_at if m <= 3.0), len(boarded_at)))
+    say("Waiting passengers replaced by someone else while waiting (a route change moved the trip's end): "
+        "{}".format(replaced))
     say("Pedestrians: the AV braked for one crossing / in the road {} times; closest to the moving AV "
         "{:.1f} m".format(yields, closest_pedestrian))
     say("Routes: {}, passing their own end before getting there: {}".format(
@@ -374,6 +381,7 @@ def main() -> int:
         ("pull-overs stop within 100 m of pressing Pull Over",
          all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
         ("every passenger gets to the AV's door to get in (within 3 m)", all(m <= 3.0 for m in boarded_at)),
+        ("the passenger who waits is the one picked up (never replaced)", replaced == 0),
         ("no pedestrian hit", not any("walker" in entry or "pedestrian" in entry for entry in collision_log)),
         ("no route passes its own end before getting there", not any(routes.values())),
         ("Reroute: a route through the map point, ending where the trip ends",

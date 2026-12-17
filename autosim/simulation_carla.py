@@ -195,6 +195,7 @@ class CarlaSimulation(Simulation):
         self.pickup: Optional[Dict[str, Any]] = None    # the next passenger, waiting or getting in
         self.next_trip_length_m = 0.0               # pickup to drop-off, for the trip being started
         self._curb_trip = False                     # the trip ends at a chosen free curb spot (after the first)
+        self.passengers_moved = 0                   # waiting passengers put somewhere else (no road back to them)
         self.lane_return_at_m: Optional[float] = None
         self.lane_offset = 0                        # lanes right of the route's lane the plan follows (- = left)
         self.lane_target = 0                        # lane the car wants; changed one lane at a time, when safe
@@ -3695,6 +3696,16 @@ class CarlaSimulation(Simulation):
     def _set_route(self, waypoints: List[Any], trip_end: Optional[int] = None) -> None:
         """Follow ``waypoints`` from here.  ``trip_end``: the index of the waypoint where the
         trip ends (a route through the operator's points: it still ends where it did)."""
+        if self._curb_trip and trip_end is None and self.route is not None:
+            # A detour, or the way the car's lane goes when it could not get into a turn's
+            # lane: that way through the next intersection, then back round to where the
+            # trip ends -- where the passenger is waiting (or the destination).
+            kept = self._keep_trip_end(waypoints)
+            if kept is not None:
+                waypoints, trip_end = kept
+                print("[carla] New way: {:.0f} m to where the trip ends (it still ends there).".format(
+                    sum(waypoints[i].transform.location.distance(waypoints[i + 1].transform.location)
+                        for i in range(trip_end))))
         self.route = _Route(waypoints, self.state.route_traveled_m)
         if trip_end is not None:
             self.route.destination_m = self.route.cumulative[min(trip_end, len(waypoints) - 1)]
@@ -3703,18 +3714,47 @@ class CarlaSimulation(Simulation):
         self.lane_return_at_m = None
         self._follow_route_lane()
         if self._curb_trip and trip_end is None:
-            # A detour, or the way the car's lane goes when it could not get into a turn's
-            # lane: the trip now ends somewhere else -- at a free curb spot there, and a
-            # passenger waiting for the car waits there too.  (They used to stay where the
-            # old route ended: the car drove to the new end and nobody was there.)
+            # No road back to where the trip ended (rare): it ends somewhere else now -- at a
+            # free curb spot there -- and the passenger (looking the same) waits there.
             self._choose_trip_end()
             pickup = self.pickup
             if pickup is not None and not pickup["boarding"] and self.route_end_action == "pickup":
+                look = pickup["walker"].type_id
                 self.walker_progress.pop(pickup["walker"].id, None)
                 self.destroy_actor(pickup["walker"])
-                self._spawn_waiting_passenger()
-                print("[carla] The route changed: the passenger now waits where it ends ({:.0f} m ahead).".format(
-                    self.destination_m - self.state.route_traveled_m))
+                self._spawn_waiting_passenger(look)
+                self.passengers_moved += 1
+                print("[carla] The route changed and no road leads back to the passenger: they now wait "
+                      "where it ends ({:.0f} m ahead).".format(self.destination_m - self.state.route_traveled_m))
+
+    def _keep_trip_end(self, waypoints: List[Any]) -> Optional[Tuple[List[Any], int]]:
+        """(route, index where the trip ends) for a new way from here during a trip: the new
+        way through its first intersection, then the shortest way by road back to where the
+        trip ends now -- so the car still stops where the passenger waits.  (The trip used to
+        end wherever the new way ended: the waiting passenger vanished and someone new
+        appeared there.)  None if the trip's end is behind the car or no road leads to it."""
+        if len(waypoints) < 2 or self.destination_m <= self.state.route_traveled_m:
+            return None
+        end = self.route.waypoints[self.route.index_at(self.destination_m)]
+        target = end.transform.location
+        splice, in_junction = None, False
+        for index, waypoint in enumerate(waypoints):
+            location = waypoint.transform.location
+            if math.hypot(location.x - target.x, location.y - target.y) < ROUTE_STEP_METERS and \
+                    waypoint.road_id == end.road_id and (waypoint.lane_id > 0) == (end.lane_id > 0):
+                return waypoints[:index + 1] + self._room_after(waypoint), index     # (on the new way)
+            if waypoint.is_junction:
+                in_junction = True
+            elif in_junction:
+                splice = min(len(waypoints) - 1, index + int(6.0 / ROUTE_STEP_METERS))   # just past it
+                break
+        if splice is None:                       # no intersection on the new way: from a little ahead
+            splice = min(len(waypoints) - 1, int(10.0 / ROUTE_STEP_METERS))
+        leg = self._road_leg(waypoints[splice], end)
+        if leg is None:
+            return None
+        route = waypoints[:splice] + leg
+        return route + self._room_after(route[-1]), len(route) - 1
 
     def _free_lane_around(self, waypoints: List[Any], blocker) -> Optional[int]:
         """A lane going our way (left first) in which the stretch past ``blocker`` is clear, or None."""
@@ -5026,12 +5066,13 @@ class CarlaSimulation(Simulation):
         right, side = road.get_right_vector(), curb_lane.lane_width / 2.0 + 1.5
         return road.location + carla.Location(right.x * side, right.y * side, 0.0), road
 
-    def _spawn_waiting_passenger(self) -> None:
-        """A pedestrian waiting on the sidewalk beside the curb lane where the trip ends."""
+    def _spawn_waiting_passenger(self, look: str = "") -> None:
+        """A pedestrian waiting on the sidewalk beside the curb lane where the trip ends
+        (looking like ``look``, a blueprint id, if given)."""
         self.pickup = None
         spot, road = self._waiting_spot(self.destination_m)
         forward = road.get_forward_vector()
-        blueprint = self._passenger_blueprint()
+        blueprint = self._passenger_blueprint(look)
         for back in (0.0, 1.5, 3.0):    # slightly earlier along the road if the spot is taken
             location = spot + carla.Location(-forward.x * back, -forward.y * back, SPAWN_HEIGHT["walker"])
             walker = self.world.try_spawn_actor(

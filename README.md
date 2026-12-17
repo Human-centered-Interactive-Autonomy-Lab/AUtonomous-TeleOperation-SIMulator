@@ -236,9 +236,12 @@ waits on the sidewalk there, and the AV pulls over at the free spot nearest
 them -- before or after, whichever is closer. If that spot is taken by the
 time it gets there and it stops further on, the passenger walks over to it
 along the sidewalk (as a person does when their ride stops a little further
-on); if the route changes on the way (a detour, or the way its lane goes when
-it could not get over for a turn), the passenger waits where the new route
-ends. The map draws the route to the passenger (the circle is where they
+on). If the route changes on the way (a detour, or the way its lane goes when
+it could not get over for a turn), the AV takes that way through the next
+intersection and then the shortest way back round to the passenger: the trip
+still ends where they wait, and they stay there. (Only if no road leads back
+does the trip end elsewhere, with the same passenger waiting there.) The map
+draws the route to the passenger (the circle is where they
 wait), not the road the curb search looked at beyond it.
 
 **Pedestrians**: the AV watches where every pedestrian near its path is
