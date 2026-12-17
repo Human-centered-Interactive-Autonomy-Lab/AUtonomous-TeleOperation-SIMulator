@@ -62,7 +62,7 @@ def make(clock, av_x=0.0, speed=9.0, parked=(), npcs=(), props=(), lane=-2):
         sim.scene_actor_ids.add(prop.id)
     sim._passenger_ids = lambda: set()
     sim._start_dropoff = lambda: False
-    sim.set_hazard_lights = lambda on: setattr(sim.state, "hazard_lights_on", on)
+    sim.set_hazard_lights = lambda on, by_pull_over=False: setattr(sim.state, "hazard_lights_on", on)
     return sim, world, ego
 
 
@@ -839,6 +839,78 @@ def test_pull_over_with_a_car_ahead_in_the_lane_slows_first(fake_carla_module):
     assert sim.mode == DrivingMode.PULLED_OVER, (sim.mode, sim.stop_reason)
     assert sim._parking is None or not sim._parking.get("entry_mps")
     assert closest > 0.5, closest
+
+
+def real_hazard_lights(sim, ego):
+    """The simulation's own hazard-light switch (make() stubs it out)."""
+    del sim.set_hazard_lights
+    ego.get_light_state, ego.set_light_state = (lambda: 0), (lambda value: None)
+
+
+@pytest.mark.parametrize("lane", [-2, -1])
+def test_quick_pull_over_hazards_at_once_and_at_the_curb_in_seconds(fake_carla_module, monkeypatch, lane):
+    """What operators asked for: Pull Over as in an emergency.  The hazard lights come on at
+    the press, and from 25 mph the AV brakes firmly while it steers for the first free stretch
+    of curb: stopped there within about 6 s (7 s from the lane further out) -- quicker than
+    the careful pull-over (kept for a trip's end), and still straight, about a foot from the
+    curb, never stopped in the street."""
+    clock = fake_carla_module
+    seconds = {}
+    for quick in (False, True):
+        monkeypatch.setattr(sc.settings, "QUICK_PULL_OVER", quick)
+        sim, world, ego = make(clock, av_x=0.0, speed=11.2, lane=lane)
+        real_hazard_lights(sim, ego)
+        run(sim, world, ego, clock, 0.5)
+        pressed = clock[0]
+        sc.CarlaSimulation.pull_over(sim)
+        assert sim.state.hazard_lights_on == quick
+        closest, street_stops = park(sim, world, ego, clock)
+        assert_at_the_curb(sim, ego)
+        assert not street_stops, street_stops
+        assert closest > 0.5, closest
+        assert sim.state.hazard_lights_on                  # (at the curb: on either way)
+        seconds[quick] = clock[0] - pressed
+    assert seconds[True] < (6.0 if lane == -2 else 7.0), seconds
+    assert seconds[True] < seconds[False] - 0.5, seconds
+
+
+@pytest.mark.parametrize("resume_in", ["seek", "drive_in", "pulled over"])
+@pytest.mark.parametrize("already_on", [False, True])
+def test_quick_pull_over_hazards_go_off_once_back_in_the_lane(fake_carla_module, resume_in, already_on):
+    """Resume pressed during the quick Pull Over (still looking, part way to the curb) or
+    after it: the hazard lights Pull Over switched on go off again once the AV is back in
+    its lane -- hazard lights the operator had switched on stay on."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.2)
+    real_hazard_lights(sim, ego)
+    if already_on:
+        sim.set_hazard_lights(True)
+    run(sim, world, ego, clock, 0.5)
+    sc.CarlaSimulation.pull_over(sim)
+    assert sim.state.hazard_lights_on
+    if resume_in == "pulled over":
+        park(sim, world, ego, clock)
+        assert sim.mode == DrivingMode.PULLED_OVER and sim.state.hazard_lights_on
+    else:
+        run(sim, world, ego, clock, 10.0, until=lambda: sim._parking["phase"] == resume_in)
+        assert sim.mode == DrivingMode.PULLING_OVER and sim._parking["phase"] == resume_in
+    sc.CarlaSimulation.resume_autonomy(sim)
+    run(sim, world, ego, clock, 15.0, until=lambda: sim._pull_out is None)
+    assert sim.mode == DrivingMode.AUTONOMOUS and sim._pull_out is None
+    assert sim.state.hazard_lights_on == already_on
+
+
+def test_the_pull_over_at_a_trip_end_stays_careful(fake_carla_module):
+    """The end of a trip (a pickup, a drop-off) is no emergency: the AV stops beside a
+    particular person, so that pull-over is the careful one, hazard lights only at the curb."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.2)
+    real_hazard_lights(sim, ego)
+    run(sim, world, ego, clock, 0.5)
+    sim.destination_m = sim.state.route_traveled_m + 120.0
+    sim._pull_over_at_route_end()
+    assert sim.mode == DrivingMode.PULLING_OVER
+    assert sim._parking["quick"] is False and not sim.state.hazard_lights_on
 
 
 class WaitingPassenger:

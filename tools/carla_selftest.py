@@ -5,8 +5,10 @@ and measures what matters for realism:
 
   * collisions of the AV (and what with),
   * every pull-over: parallel parked or pulled in, how far from the curb and how
-    straight, how close it came to moving and to parked vehicles, and how long it
-    stood still in the street while looking for a spot,
+    straight, how close it came to moving and to parked vehicles, how long it
+    stood still in the street while looking for a spot, the seconds from pressing
+    Pull Over to standing at the curb, and whether the hazard lights came on at the
+    press (the quick, emergency Pull Over -- QUICK_PULL_OVER),
   * lane changes: how many, and any in or right next to intersections,
   * turns: whether the car came out of each turn in the matching lane (right lane ->
     right lane, left lane -> left lane),
@@ -172,6 +174,7 @@ def main() -> int:
         # Pull over now and then; measure how close it comes to other vehicles.
         if pull_started is None and now >= next_pull and sim.mode == DrivingMode.AUTONOMOUS:
             sim.pull_over()
+            hazards_at_press = sim.state.hazard_lights_on
             pull_started, pull_collisions = now, collisions_seen
             pull_from = state.route_traveled_m
             pull_closest = pull_closest_parked = 99.0
@@ -203,6 +206,7 @@ def main() -> int:
                 how = getattr(sim, "last_pull_over", None) if result.startswith("pulled over") else None
                 pulls.append({"result": result, "closest": pull_closest, "parked": pull_closest_parked,
                               "seconds": now - pull_started, "street_stop": street_stop, "how": how,
+                              "hazards": hazards_at_press,
                               "metres": max(0.0, state.route_traveled_m - pull_from)})
                 pull_started = None
                 next_pull = now + options.pull_over_every
@@ -322,6 +326,11 @@ def main() -> int:
         say("   {:<62} closest: moving car {:.1f} m, parked car {:.1f} m; stood in the street {:.0f} s; "
             "took {:.0f} s and {:.0f} m".format(detail, pull["closest"], pull["parked"], pull["street_stop"],
                                                pull["seconds"], pull["metres"]))
+    parked = sorted(p["seconds"] for p in pulls if p["result"].startswith("pulled over"))
+    if parked:
+        say("   Pull Over to standing at the curb: {:.0f} s typically (median), {:.0f} s the quickest, "
+            "{:.0f} s the longest ({} Pull Over)".format(parked[len(parked) // 2], parked[0], parked[-1],
+                                                         "quick" if settings.QUICK_PULL_OVER else "careful"))
     say("Lane changes while driving: {}".format(lane_changes))
     say("Turns: {}, into the matching lane: {}".format(len(turns), sum(1 for t in turns if t[4])))
     for seconds, change, before, after, kept in turns:
@@ -380,6 +389,8 @@ def main() -> int:
         ("turns end in the matching lane (right lane -> right lane)", all(t[4] for t in turns)),
         ("pull-overs stop within 100 m of pressing Pull Over",
          all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
+        ("hazard lights on at the Pull Over press (quick Pull Over)",
+         not settings.QUICK_PULL_OVER or all(p["hazards"] for p in pulls)),
         ("every passenger gets to the AV's door to get in (within 3 m)", all(m <= 3.0 for m in boarded_at)),
         ("the passenger who waits is the one picked up (never replaced)", replaced == 0),
         ("no pedestrian hit", not any("walker" in entry or "pedestrian" in entry for entry in collision_log)),

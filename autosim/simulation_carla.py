@@ -196,6 +196,7 @@ class CarlaSimulation(Simulation):
         self.next_trip_length_m = 0.0               # pickup to drop-off, for the trip being started
         self._curb_trip = False                     # the trip ends at a chosen free curb spot (after the first)
         self.passengers_moved = 0                   # waiting passengers put somewhere else (no road back to them)
+        self._hazards_by_pull_over = False          # on by the quick Pull Over (off again if cancelled)
         self.lane_return_at_m: Optional[float] = None
         self.lane_offset = 0                        # lanes right of the route's lane the plan follows (- = left)
         self.lane_target = 0                        # lane the car wants; changed one lane at a time, when safe
@@ -2300,7 +2301,9 @@ class CarlaSimulation(Simulation):
             return
         if self.mode != DrivingMode.AUTONOMOUS:
             self._replan_from_here()                # e.g. after an E-STOP: continue from where the car is
-        self._start_pull_over()
+        self._start_pull_over(quick=settings.QUICK_PULL_OVER)
+        if settings.QUICK_PULL_OVER and not self.state.hazard_lights_on:
+            self.set_hazard_lights(True, by_pull_over=True)      # (an emergency: everyone sees it at once)
 
     def _pull_over_at_route_end(self) -> None:
         """Pull over at the curb where the trip ends: the free spot nearest the destination
@@ -2318,12 +2321,16 @@ class CarlaSimulation(Simulation):
         return max(settings.ROUTE_END_PULL_OVER_START_METERS,
                    settings.ROUTE_END_SPOT_WINDOW_METERS + braking + 5.0)
 
-    def _start_pull_over(self, not_before_m: float = 0.0, near_m: Optional[float] = None) -> None:
+    def _start_pull_over(self, not_before_m: float = 0.0, near_m: Optional[float] = None,
+                         quick: bool = False) -> None:
+        """``quick``: the operator's Pull Over -- firm braking and a sharper, quicker move to
+        the curb (QUICK_PULL_OVER_*); otherwise (a trip's end) the gentle one."""
         self.curb_after_m = None
         self.pull_over_end_m = self.state.route_traveled_m
         self._pull_out = None
         self._parking = {"phase": "seek", "spot": None, "next_search": 0.0, "not_before_m": not_before_m,
-                         "near_m": near_m, "skip_to_m": 0.0, "since": time.monotonic(), "searches": 0}
+                         "near_m": near_m, "skip_to_m": 0.0, "since": time.monotonic(), "searches": 0,
+                         "quick": quick}
         self.agent.set_offset(0.0)
         self._agent_offset = 0.0
         self.mode = DrivingMode.PULLING_OVER
@@ -2350,6 +2357,25 @@ class CarlaSimulation(Simulation):
         park = self._parking
         return self.mode == DrivingMode.PULLING_OVER and park is not None and park["spot"] is not None
 
+    def _quick_pull_over(self) -> bool:
+        return bool(self._parking is not None and self._parking.get("quick"))
+
+    def _pull_over_decel(self) -> float:
+        """Braking while pulling over (m/s^2): firm for the operator's Pull Over."""
+        return settings.QUICK_PULL_OVER_DECEL_MPS2 if self._quick_pull_over() else settings.PULL_OVER_DECEL_MPS2
+
+    def _pull_in_mps(self) -> float:
+        """The speed (m/s) a pull-in into a free stretch starts at, at most."""
+        mph = settings.QUICK_PULL_IN_SPEED_MPH if self._quick_pull_over() else settings.PULL_IN_SPEED_MPH
+        return min(self.target_speed_mph, mph) * MPH_TO_MPS
+
+    def _pull_in_lateral_accel(self) -> float:
+        return settings.QUICK_PULL_IN_LATERAL_ACCEL_MPS2 if self._quick_pull_over() else \
+            settings.PULL_IN_LATERAL_ACCEL_MPS2
+
+    def _pull_in_stop_decel(self) -> float:
+        return settings.QUICK_PULL_IN_STOP_DECEL_MPS2 if self._quick_pull_over() else PULL_IN_STOP_DECEL
+
     def _pull_over_speed_cap_kmh(self) -> float:
         """Looking for a spot: no faster than CURB_SEARCH_SPEED_MPH; with one ahead, slowing
         down (PULL_OVER_DECEL_MPS2) so the car is at its entry speed where it starts to steer in."""
@@ -2358,12 +2384,13 @@ class CarlaSimulation(Simulation):
         if park is not None and park["spot"] is not None:
             slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
             if park["spot"]["kind"] == "drive_in":
-                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS,
-                           park["spot"].get("entry_mps") or 0.0)
+                slow = max(slow, self._pull_in_mps(), park["spot"].get("entry_mps") or 0.0)
             to_start = max(0.0, park["spot"]["start_m"] - self.state.route_traveled_m)
             # A spot found: on toward it at speed and brake for it like a driver (not
             # crawling there at the search speed).
             cap = math.sqrt(slow * slow + 2.0 * settings.PULL_OVER_DECEL_MPS2 * to_start)
+            # (begun braking at once and gently; firmer -- up to _pull_over_decel -- only for
+            # a spot close ahead: the spots it can still reach are worked out with that)
             merge = self._merge_speed()
             if merge is not None:
                 cap = merge                                # (the spot moves on until it is in that lane)
@@ -2458,7 +2485,10 @@ class CarlaSimulation(Simulation):
                 excess = self.state.speed_mps - self._pull_over_speed_cap_kmh() / 3.6
                 if excess > 0.3:
                     control.throttle = 0.0
-                    control.brake = max(control.brake, min(0.6, 0.2 + 0.15 * excess))
+                    if self._quick_pull_over():                # (firmly: the operator's Pull Over)
+                        control.brake = max(control.brake, min(0.8, 0.25 + 0.3 * excess))
+                    else:
+                        control.brake = max(control.brake, min(0.6, 0.2 + 0.15 * excess))
             return control
         return self._park_step()
 
@@ -2486,11 +2516,18 @@ class CarlaSimulation(Simulation):
         ready, from_d, lanes_to_go = self._pull_over_start()
         if spot is not None:
             # Still free, and still reachable braking firmly if the car is running late?
-            firm, _, _ = self._pull_over_start(decel=settings.PULL_OVER_FIRM_DECEL_MPS2)
+            firm, _, _ = self._pull_over_start(decel=max(settings.PULL_OVER_FIRM_DECEL_MPS2,
+                                                         self._pull_over_decel() + 1.0))
             obstacles = self._route_obstacles(spot["route_m"] - 40.0, spot["route_m"] + 30.0)
             why: List[str] = []
             plan = self._spot_plan(spot["route_m"], car, obstacles, {k: v - 1.0 for k, v in firm.items()}, from_d,
                                    lanes_to_go, kinds=(spot["kind"],), why=why)
+            if plan is None and spot["kind"] == "drive_in":
+                # The pull-in chosen (begun from speed) still works? (The ones tried afresh
+                # depend on the speed now: they used to drop a spot that was still fine.)
+                plan = self._spot_plan(spot["route_m"], car, obstacles, {k: v - 1.0 for k, v in firm.items()},
+                                       from_d, lanes_to_go, kinds=("drive_in",), why=why,
+                                       fixed=(spot["length"], spot.get("entry_mps")))
             if plan is not None:
                 if spot["start_m"] < firm[spot["kind"]] - 1.0:
                     park["spot"] = plan                  # its first start is behind us: a later one
@@ -2542,10 +2579,10 @@ class CarlaSimulation(Simulation):
 
         Like a driver, it brakes while it moves over: the earliest start is the longer of
         the braking distance (at ``decel``, default PULL_OVER_DECEL_MPS2) and the lane changes."""
-        decel = decel or settings.PULL_OVER_DECEL_MPS2
+        decel = decel or self._pull_over_decel()
         traveled, speed = self.state.route_traveled_m, self.state.speed_mps
         slow = min(self.target_speed_mph, settings.PULL_OVER_SPEED_MPH) * MPH_TO_MPS
-        entry = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
+        entry = max(slow, self._pull_in_mps())
         here = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
         _, curb_lanes = _rightmost_lane(here)
         lanes_to_go = max(0, curb_lanes - self.lane_offset)
@@ -2610,7 +2647,7 @@ class CarlaSimulation(Simulation):
         further on can start at once (steering toward the curb while braking), take that --
         the car heads for the curb right away, as the operator expects, for a metre or two more."""
         if plan["kind"] != "drive_in" or plan.get("entry_mps") or \
-                self.state.speed_mps <= settings.PULL_IN_SPEED_MPH * MPH_TO_MPS + 0.5:
+                self.state.speed_mps <= self._pull_in_mps() + 0.5:
             return plan
         for extra in (1.0, 2.0, 3.0):
             other = self._spot_plan(plan["route_m"] + extra, car, obstacles, ready, from_d, lanes_to_go,
@@ -2702,14 +2739,15 @@ class CarlaSimulation(Simulation):
         ``shift`` metres sideways: gentle in the bends (PULL_IN_LATERAL_ACCEL_MPS2 where the S
         is sharpest) and able to stop at its end (PULL_OVER_DECEL_MPS2, the last 4 m at
         PULL_IN_STOP_DECEL)."""
-        bend = math.sqrt(settings.PULL_IN_LATERAL_ACCEL_MPS2 * length * length / (6.0 * max(0.05, abs(shift))))
-        stop = math.sqrt(2.0 * PULL_IN_STOP_DECEL * 4.0 + 2.0 * settings.PULL_OVER_DECEL_MPS2 * max(0.0, length - 4.3))
+        bend = math.sqrt(self._pull_in_lateral_accel() * length * length / (6.0 * max(0.05, abs(shift))))
+        stop = math.sqrt(2.0 * self._pull_in_stop_decel() * 4.0 +
+                         2.0 * self._pull_over_decel() * max(0.0, length - 4.3))
         return min(bend, stop, self.target_speed_mph * MPH_TO_MPS)
 
     def _pull_in_length_from(self, speed: float, shift: float) -> float:
         """The shortest pull-in the car can start right away at ``speed`` (see _pull_in_entry_speed)."""
-        bend = speed * math.sqrt(6.0 * max(0.05, abs(shift)) / settings.PULL_IN_LATERAL_ACCEL_MPS2)
-        stop = 4.3 + max(0.0, speed * speed - 2.0 * PULL_IN_STOP_DECEL * 4.0) / (2.0 * settings.PULL_OVER_DECEL_MPS2)
+        bend = speed * math.sqrt(6.0 * max(0.05, abs(shift)) / self._pull_in_lateral_accel())
+        stop = 4.3 + max(0.0, speed * speed - 2.0 * self._pull_in_stop_decel() * 4.0) / (2.0 * self._pull_over_decel())
         return max(bend, stop) + 0.2
 
     def _traffic_ahead_near_curb(self, obstacles, spot_m: float, lane_d: float) -> bool:
@@ -2724,12 +2762,14 @@ class CarlaSimulation(Simulation):
 
     def _spot_plan(self, spot_m: float, car, obstacles, ready: Dict[str, float], from_d: float, lanes_to_go: int,
                    kinds: Sequence[str] = ("drive_in", "parallel"), tried: Optional[set] = None,
-                   why: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+                   why: Optional[List[str]] = None,
+                   fixed: Optional[Tuple[float, Optional[float]]] = None) -> Optional[Dict[str, Any]]:
         """How to get into the curb spot with the car's middle at ``spot_m``, or None if it cannot
         (and then, with ``why``, the reason is added to it).  ``ready``: for each way in
         ("drive_in", "parallel"), the route_m where the car can start it at the earliest.
         With ``tried`` (a search), a space between parked cars is checked at the places that
-        suit backing in (set by the car in front), once per car in front."""
+        suit backing in (set by the car in front), once per car in front.  ``fixed`` (length,
+        entry speed or None): only that pull-in (the one already chosen)."""
         def no(reason: str) -> None:
             if why is not None:
                 why.append(reason)
@@ -2801,15 +2841,22 @@ class CarlaSimulation(Simulation):
             # moving ahead in the curb lane (it slows down faster than the traffic there).
             fast = {}
             speed = self.state.speed_mps
-            if speed > settings.PULL_IN_SPEED_MPH * MPH_TO_MPS + 0.5 and not self._traffic_ahead_near_curb(
+            if speed > self._pull_in_mps() + 0.5 and not self._traffic_ahead_near_curb(
                     obstacles, spot_m, lane_d):
                 longest = self._pull_in_length_from(speed, shift)
                 for share in (1.0, 0.8, 0.65):
                     length = round(longest * share, 1)
                     entry = self._pull_in_entry_speed(length, shift)
-                    if length > max(classic) + 1.0 and entry > settings.PULL_IN_SPEED_MPH * MPH_TO_MPS:
-                        braking = max(0.0, speed * speed - entry * entry) / (2.0 * settings.PULL_OVER_DECEL_MPS2)
+                    if length > max(classic) + 1.0 and entry > self._pull_in_mps():
+                        braking = max(0.0, speed * speed - entry * entry) / (2.0 * self._pull_over_decel())
                         fast[length] = (entry, traveled + max(braking, lane_change_room) + 1.0)
+            if fixed is not None:
+                length, entry = fixed
+                classic, fast = {length}, {}
+                if entry:
+                    firm = max(settings.PULL_OVER_FIRM_DECEL_MPS2, self._pull_over_decel() + 1.0)
+                    braking = max(0.0, speed * speed - entry * entry) / (2.0 * firm)
+                    fast = {length: (entry, traveled + max(braking, lane_change_room))}
             for length in sorted(classic | set(fast), reverse=True):
                 start_m = spot_m - length
                 entry, earliest = fast.get(length, (None, None))
@@ -3025,6 +3072,8 @@ class CarlaSimulation(Simulation):
         s, d, psi = self._rear_axle_pose(car, frame)
         if abs(d) > 1.2 or abs(psi) > 15.0:
             return False                                   # still changing lanes
+        if self._parking.get("quick") and spot["kind"] == "drive_in" and (abs(d) > 0.8 or abs(psi) > 6.0):
+            return False      # (quick: a sharp S from mid lane change ends at an angle on the curb)
         end_s = -0.5 * car.wheelbase
         if spot["kind"] == "drive_in":
             stop_s, stop_d, phase = end_s, spot["target_d"], "drive_in"
@@ -3041,6 +3090,7 @@ class CarlaSimulation(Simulation):
             if behind and ahead:
                 goal = 0.5 * (max(behind) + min(ahead))
         self._parking.update(phase=phase, frame=frame, start_s=s, from_d=d, stop_s=stop_s, stop_d=stop_d, goal=goal,
+                             quick=self._parking.get("quick", False),
                              end_s=end_s, target_d=spot["target_d"], curb_d=spot["curb_d"], kind=spot["kind"],
                              entry_mps=spot.get("entry_mps"),
                              phase_since=time.monotonic(), blocked_since=None, moves=0, direction=0,
@@ -3107,12 +3157,16 @@ class CarlaSimulation(Simulation):
             left = max(0.0, remaining - 0.1)
             room = 2.0 * 1.2 * left                       # (stopping gently beside the space)
             if phase == "drive_in":
-                slow = max(slow, min(self.target_speed_mph, settings.PULL_IN_SPEED_MPH) * MPH_TO_MPS)
-                room = 2.0 * PULL_IN_STOP_DECEL * left    # (no long creep to the end of a free stretch)
+                # Up to the pull-in speed (QUICK_PULL_IN_SPEED_MPH for the quick Pull Over), but
+                # no faster than the S it steers allows (begun late, it is a sharper one).
+                length, shift = park["stop_s"] - park["start_s"], park["stop_d"] - park["from_d"]
+                bend = math.sqrt(self._pull_in_lateral_accel() * length * length / (6.0 * max(0.05, abs(shift))))
+                slow = max(slow, min(self._pull_in_mps(), bend))
+                room = 2.0 * self._pull_in_stop_decel() * left   # (no long creep to the end of a free stretch)
                 if park.get("entry_mps"):                 # begun while braking from speed: brake on
                     slow = max(slow, park["entry_mps"])
-                    room = 2.0 * PULL_IN_STOP_DECEL * min(left, 4.0) + \
-                        2.0 * settings.PULL_OVER_DECEL_MPS2 * max(0.0, left - 4.0)
+                    room = 2.0 * self._pull_in_stop_decel() * min(left, 4.0) + \
+                        2.0 * self._pull_over_decel() * max(0.0, left - 4.0)
             wanted = min(slow, max(0.5, math.sqrt(room)))
             throttle, brake = parking.speed_control(speed, wanted)
             return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake)
@@ -3136,14 +3190,18 @@ class CarlaSimulation(Simulation):
                 barely = d - park["rev_from_d"] < 0.3 and abs(psi) < 5.0
                 return self._parking_wait(blocker, abort_after=15.0 if barely else None)
             park["blocked_since"] = None
-            throttle, brake = parking.speed_control(speed, 0.6)
+            backing = settings.QUICK_REVERSE_SPEED_MPS if park.get("quick") else 0.6
+            throttle, brake = parking.speed_control(speed, backing)
             return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake, reverse=True)
 
         # settle: straighten up on the line about a foot from the curb, forward and back
         target_d = park["target_d"]
         cs, cd = car.centre(s, d, psi)
+        quick = park.get("quick", False)
         lined_up = abs(psi) <= 2.5 and abs(target_d - cd) <= 0.12
         goal = park["goal"]                                 # the middle of the space
+        if quick and park["kind"] == "drive_in" and lined_up and park["direction"] == 0 and speed <= 0.05:
+            return self._finish_parking()     # (a free stretch: no shuffling to its middle in an emergency)
         if now - park["phase_since"] > settings.PARKING_MAX_SECONDS or park["moves"] > settings.PARKING_MAX_MOVES:
             if speed > 0.05:
                 return hold
@@ -3177,7 +3235,7 @@ class CarlaSimulation(Simulation):
             park["last_direction"], park["direction"] = direction, 0
             return hold
         park["blocked_since"] = None
-        throttle, brake = parking.speed_control(speed, 0.5)
+        throttle, brake = parking.speed_control(speed, 0.8 if quick else 0.5)
         return carla.VehicleControl(throttle=throttle, steer=car.steer_for(wheel), brake=brake, reverse=direction < 0)
 
     def _next_parking_phase(self, phase: str, **values):
@@ -3232,7 +3290,7 @@ class CarlaSimulation(Simulation):
         self._pull_out = {"frame": frame, "curb_d": park["curb_d"], "phase": "wait"}
         self._parking = None
         self.pull_over_end_m = self.state.route_traveled_m
-        self.set_hazard_lights(True)
+        self.set_hazard_lights(True, by_pull_over=self._hazards_by_pull_over)   # (Pull Over's: off once back out)
         if self.route_finishing and self.route_end_action == "pickup":
             self.route_finishing = False
             self.mode = DrivingMode.PICKING_UP
@@ -3251,6 +3309,8 @@ class CarlaSimulation(Simulation):
         self._parking = None
         if park is not None and park.get("frame") is not None and park["phase"] != "seek":
             self._pull_out = {"frame": park["frame"], "curb_d": park["curb_d"], "phase": "wait"}
+        elif park is not None and self._hazards_by_pull_over:
+            self.set_hazard_lights(False)     # (the quick Pull Over's hazards; part way in: once back out)
 
     def _pull_out_step(self):
         """Leaving the curb: wait for a gap in the traffic, back up a little if parked tight,
@@ -3334,6 +3394,8 @@ class CarlaSimulation(Simulation):
         """In the lane again: normal driving from here."""
         self._pull_out = None
         self._replan_from_here()
+        if self._hazards_by_pull_over:
+            self.set_hazard_lights(False)
         return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
 
     def _traffic_for_pull_out(self, frame, s: float, obstacles) -> Optional[Any]:
@@ -4015,7 +4077,10 @@ class CarlaSimulation(Simulation):
     def apply_manual_input(self, throttle: float, steer: float, brake: float, reverse: bool) -> None:
         self.manual_input = (throttle, steer, brake, reverse)
 
-    def set_hazard_lights(self, on: bool) -> None:
+    def set_hazard_lights(self, on: bool, by_pull_over: bool = False) -> None:
+        """``by_pull_over``: switched on by the operator's Pull Over itself -- off again once the
+        car is back in its lane (hazards the operator switched on stay on)."""
+        self._hazards_by_pull_over = on and by_pull_over
         self.state.hazard_lights_on = on
         self._blinker = None                  # hazards own the blinkers; turn signals re-applied after
         if self.ego is None:

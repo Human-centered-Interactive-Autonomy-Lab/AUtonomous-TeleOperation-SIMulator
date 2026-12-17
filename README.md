@@ -118,8 +118,9 @@ by hand (see `git status`).
 presses Pull Over every 45 s, and reports collisions; for every pull-over,
 whether it parallel parked or pulled in, how far from the curb and how
 straight it ended, how close it came to moving and to parked cars, and how
-long it stood in the street; lane changes (and any in / next to
-intersections); whether every turn ended in the matching lane; how far each
+long it stood in the street, how many seconds from the press to standing at
+the curb, and whether the hazard lights came on at the press; lane changes
+(and any in / next to intersections); whether every turn ended in the matching lane; how far each
 pull-over went after Pull Over was pressed, how close to the waiting
 passenger the AV stopped at each pickup and whether the passenger got to its
 door; how often the AV braked for a pedestrian and how close any came to the
@@ -161,13 +162,27 @@ reason for waiting and collision, with the moment it happened.
   in the street to wait for a spot. The terminal prints the scan, e.g.
   `Curb scan (8.9 m/s, 1 lane(s) from the curb lane): 3-24 m parked car /
   obstacle; 25 m too close to stop for; FREE at 28 m (back into the space)`.
+* **Quick, as in an emergency** (`QUICK_PULL_OVER`, on by default): pressing
+  Pull Over turns the hazard lights on at once, and the AV brakes firmly (up
+  to about 4.5 m/s^2) while it steers for the first free spot it can safely
+  reach: a free stretch of curb it pulls into in a sharper S (from up to 15
+  mph, 2.5 m/s^2 sideways), or -- with the curb lined with parked cars -- a
+  single space it backs into (a little faster). It still never stops in a
+  traffic lane, and the checks for cars, obstacles and people are the same.
+  In the fake-traffic tests, from 25 mph it stands at the curb 5.3 s after
+  the press from the curb lane (was 7.0 s) and 6.6 s from the next lane out
+  (was 7.6 s); backing into a single space 60 m ahead takes 21 s (was 24 s).
+  The hazard lights it switched on go off once it is back in its lane after
+  Resume (ones the operator switched on stay on). The end of a trip (pickup,
+  drop-off) stays the careful pull-over: there it stops beside a particular
+  person. `QUICK_PULL_OVER = False` makes every pull-over the careful one.
 * **Free curb right beside it**: when the AV is already in the curb lane and
   the curb is free just ahead, it starts moving over at once -- in the same
   moment it starts braking -- in one flatter S-curve (sideways acceleration
-  at most `PULL_IN_LATERAL_ACCEL_MPS2` = 1.5 m/s^2), instead of first braking
-  to walking pace in its lane. At 25 mph it stops at the curb about 24 m on,
-  some 4 s after Pull Over was pressed. If a car ahead in its lane is close
-  to the curb, it slows down first, as before.
+  at most `PULL_IN_LATERAL_ACCEL_MPS2` = 1.5 m/s^2, 2.5 with the quick Pull
+  Over), instead of first braking to walking pace in its lane. At 25 mph it
+  stops at the curb about 24 m on. If a car ahead in its lane is close to the
+  curb, it slows down first, as before.
 * **Heavy traffic in the curb lane**: the AV picks a gap in it (preferably
   the one just behind, as it is slowing down anyway), eases off to that
   lane's speed and merges in behind a car -- it no longer drives along beside

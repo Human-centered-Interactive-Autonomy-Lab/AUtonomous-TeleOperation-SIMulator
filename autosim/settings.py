@@ -379,6 +379,19 @@ PULL_IN_SPEED_MPH: float = 10.0               # steering into a free stretch sta
 # driver) -- the car heads for the curb at once; this much sideways acceleration
 # at most where the S-bend is sharpest.
 PULL_IN_LATERAL_ACCEL_MPS2: float = 1.5
+# Pull Over pressed by the operator: a quick, emergency pull-over.  Hazard lights on
+# at once; it brakes firmly and steers for the curb together, into the first free
+# spot it can reach (a stretch it drives straight into, or a single space between
+# parked cars that it backs into -- it never stops in a traffic lane).  Stopping at
+# a trip's end (pickup, drop-off) stays careful: it stops beside a particular person.
+# (The hazard lights Pull Over switches on go off again once the car is back in its
+# lane after Resume; ones the operator switched on stay on.)
+QUICK_PULL_OVER: bool = True
+QUICK_PULL_OVER_DECEL_MPS2: float = 4.5         # braking from the press (a firm stop, not a slam)
+QUICK_PULL_IN_SPEED_MPH: float = 15.0           # steering into a free stretch starts at up to this speed
+QUICK_PULL_IN_LATERAL_ACCEL_MPS2: float = 2.5   # sideways, where the S toward the curb is sharpest
+QUICK_PULL_IN_STOP_DECEL_MPS2: float = 3.0      # the last metres into the spot
+QUICK_REVERSE_SPEED_MPS: float = 1.0            # backing into a single space
 PULL_OVER_FOLLOW_GAP_METERS: float = 10.0      # looking for a spot: stop this far behind standing traffic
 CLEAR_LEFTOVER_ACTORS_AT_START: bool = True    # remove cars / people / sensors left by killed runs
 REPLACE_MAP_PARKED_CARS: bool = False         # map parked cars -> spawned parked vehicles (experimental)
