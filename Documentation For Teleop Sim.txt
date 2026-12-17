@@ -1672,3 +1672,358 @@ TODO / NEXT TIME
 [ ] Open from before: police_blockage "Take detour" check; README Python
     note; better "NOT CONNECTED" message.
 ==========================================================================
+
+
+==========================================================================
+AUTOSIM WORK LOG - 2026-12-16
+Project: AUTOSIM (AUtonomous TeleOperation SIMulator)
+Repo: https://github.com/Human-centered-Interactive-Autonomy-Lab/AUtonomous-TeleOperation-SIMulator
+Setup: Windows, Python 3.10.11, CARLA 0.9.15 (packaged), Town10HD_Opt,
+       heavy traffic
+Commits: straight to main, no pull requests from today on (section 1)
+         2f5f009 = Reroute: no box, Return button, click a point
+                   to remove it
+         e901eed = Pickups: a route change still ends where the
+                   passenger waits
+         197f113 = Pull Over: quick, like an emergency
+         b5e08ca = Pickups stop beside the passenger; full stop at
+                   stop signs
+==========================================================================
+
+SUMMARY
+-------
+Goal today: only one branch (main); a simpler Reroute tool; the car
+stops for the passenger who is actually waiting (no driving past them
+and picking up someone "out of nowhere"); a Pull Over quick enough for
+an emergency; the AV obeys stop signs and does not stop for nothing.
+Five rounds of: test in CARLA (heavy traffic, Town10) -> fix -> push.
+
+Round 1 -> branches: all 48 merged branches deleted (I ran the delete
+           command); main is the only branch on GitHub.
+Round 2 -> 2f5f009: Reroute put a box with text on the map; wanted
+           click-a-point-to-remove and a Return button under Reroute.
+Round 3 -> e901eed: after the first drop-off, the car skipped the
+           person waiting, went further on and picked up someone random
+           who appeared from nothing.
+Round 4 -> 197f113: Pull Over took too long to "think"; it should be
+           quick and safe, as in an emergency. My choice: C (back into
+           a single space; never stop in traffic).
+Round 5 -> b5e08ca: the car did not stop at stop signs, and stopped when
+           there was no cross traffic or light; pickups still went past
+           the person (the blue point moved on to where nobody was, and
+           someone got in "by magic").
+
+- Automated tests: 171 -> 199 (172 after 2f5f009, 174 after e901eed,
+  183 after 197f113, 199 with b5e08ca).
+NOTE: Claude tested in the fake CARLA only; CARLA results came from my
+runs. b5e08ca (round 5) has not been run in CARLA yet, and there is no
+selftest_report.txt from today's work yet. The "stops for nothing"
+problem is NOT fixed yet: logging was added to find the cause
+(section 7).
+
+
+--------------------------------------------------------------------------
+1. GITHUB: ONE BRANCH (main)
+--------------------------------------------------------------------------
+What I asked: work on main only and delete all the other branches.
+- All 48 branches besides main were fully merged into it and no pull
+  requests were open, so deleting them lost nothing.
+- Claude's cloud session could not delete them (its network blocks
+  deleting branches on GitHub, by git and by the GitHub API). So I ran
+  one "git push origin --delete <48 branch names>" from my computer.
+  Checked afterwards: main is the only branch on GitHub. ("git fetch
+  --prune" on each computer clears the old names from its copy.)
+- From now on Claude commits straight to main and pushes: no branches,
+  no pull requests. I only run "git pull".
+- A change now reaches main without me approving it on GitHub first.
+  Every commit is still in the history and can be undone (git revert).
+- (So the 12/14 question "turn on Automatically delete head branches"
+  no longer matters.)
+
+
+--------------------------------------------------------------------------
+2. REROUTE: NO BOX, RETURN BUTTON, CLICK A POINT TO REMOVE IT (2f5f009)
+--------------------------------------------------------------------------
+What I asked (with a screenshot): get rid of the box with text that
+shows on the map when Reroute is pressed; clicking a point removes it at
+once, no extra click; a new "Return" button right below Reroute to get
+out of the tool.
+Now:
+- The box along the bottom of the map (instructions, Undo / Cancel /
+  Go) is gone. The GPS and scale stay there as usual while rerouting.
+- One click on a point removes it at once: the other points renumber
+  and the orange route is planned again without it. The cursor is a
+  hand over a point. The Undo button is gone.
+- Return (leave the tool, keep the current route) and Go (use the new
+  route) appear right below Reroute while placing points. Esc and
+  pressing Reroute again also leave. Map tools that do not fit beside
+  Reroute (e.g. Send location on a narrow map) move along after them.
+- Go was kept (12/14: "press Go to confirm"); it is greyed out until
+  there is a route through the points.
+- A refused (red) point: the reason (e.g. "Point 2 is not on a road")
+  shows for a few seconds as a message in the Actions top-right corner,
+  only when a point is refused.
+- Logged: reroute_remove (new); reroute_cancel now says how (return,
+  esc, reroute). Listed in docs/DATA.md.
+
+
+--------------------------------------------------------------------------
+3. PICKUP: NO STRANGER AFTER A ROUTE CHANGE  (e901eed)
+--------------------------------------------------------------------------
+What I saw: drop-off at the start, then pick up and drop off again; on
+a later pickup the car skipped the place where the person stood, went
+further on and picked up someone random from nothing.
+Cause (found in the code): when the route changed on the way to a
+pickup (it could not get into the lane for a turn in heavy traffic and
+went the way its own lane goes, or took a detour), the trip ended
+wherever the new route ended. The waiting passenger was deleted and a
+new, random-looking person was spawned at the new end. (12/14's "the
+passenger now waits where it ends" did exactly that.)
+Now:
+- The car takes the new way through the next intersection, then the
+  shortest way by road back round to the passenger. The trip still ends
+  where they wait, they stay there, and the car parks beside them.
+- Only if no road at all leads back does the trip end elsewhere; then
+  the person waiting there looks the same.
+- Terminal (replaces "The route changed: the passenger now waits ..."):
+    New way: N m to where the trip ends (it still ends there).
+- Self-test check: "the passenger who waits is the one picked up (never
+  replaced)".
+
+
+--------------------------------------------------------------------------
+4. PULL OVER: QUICK, LIKE AN EMERGENCY  (197f113)
+--------------------------------------------------------------------------
+What I asked: the car takes too long to "think" before pulling over. It
+should be quick and safe, as in an emergency: find any spot on the
+right-hand curb and pull over without hitting cars, obstacles or
+pedestrians.
+What was slow (fake CARLA, 25 mph):
+- Not the thinking: the curb scan takes 1-22 ms, and Pull Over has no
+  input delay by default.
+- The driving: 2.2 s braking in its lane before steering, 3.7 s easing
+  in at about 10 mph, 1 s straightening up; it looked up to 150 m ahead
+  for a place that fits all its rules; backing into a single space took
+  up to 45 s; it waited for a gap before changing lanes.
+- "Uses its camera": the car already gets every car, parked car,
+  obstacle and person straight from CARLA (like perfect sensors),
+  which is faster and more reliable than reading camera images. Kept.
+My choice for a curb lined with parked cars (no gap to drive into):
+  C = back into a single space; it must never stop in a traffic lane.
+  ("I do not want the car to park in the middle of traffic. It needs to
+  find a spot asap.")
+Now (QUICK_PULL_OVER = True):
+- Hazard lights on the moment Pull Over is pressed.
+- Brakes firmly (about 4.5 m/s^2; was about 3) and steers for the curb
+  at the same time, instead of slowing down first.
+- Takes the first free spot it can safely reach: a free stretch of curb
+  -> pulls straight in on a sharper S (from up to 15 mph, 2.5 m/s^2
+  sideways); a curb full of parked cars -> backs into the first single
+  space (backing a little faster).
+- Still never stops in a traffic lane; the checks for cars, obstacles,
+  people and intersections are the same.
+- The hazards Pull Over switched on go off once the car is back in its
+  lane after Resume. Hazards I switched on myself stay on.
+- Pickups and drop-offs keep the careful pull-over (they must stop
+  beside one particular person).
+- Fixed on the way: in heavy traffic the quick pull-in began before the
+  lane change was finished and reached the curb at 9 degrees -> it now
+  finishes the lane change first. A pull-in chosen while braking from
+  speed is kept (the half-second re-check used to drop it and the car
+  passed the gap). No shuffle to the middle of a free stretch once it
+  is straight at the curb.
+Time from the press to standing at the curb (fake CARLA, 25 mph):
+    Already in the curb lane, free curb        7.0 s  ->  5.3 s
+    One lane further out, free curb            7.6 s  ->  6.6 s
+    Backing into a single space 60 m ahead    24 s    -> 21 s
+- It cannot be instant: braking from 25 mph to a stop alone takes a
+  few seconds.
+- QUICK_PULL_OVER = False brings back the careful pull-over everywhere.
+
+
+--------------------------------------------------------------------------
+5. PICKUP: STOP BESIDE THE PASSENGER, NO "MAGIC" BOARDING  (b5e08ca)
+--------------------------------------------------------------------------
+What I saw: coming up to a pickup the car passed the person, the blue
+point moved on to a place where nobody was, and someone got in "by
+magic" although we had already passed the person.
+Cause: near the pickup the car was often in the lane next to the curb
+lane. With traffic in the curb lane it could not get over in time, so
+its stop moved on to the next free spot past the passenger (the blue
+point = the end of the route on the map, so it moved too). The
+passenger then walked after the car, and if they got stuck on a curb
+or pole they were moved to the car in one jump - so they seemed to
+appear out of nowhere.
+- The old code in the fake world stopped 17 m, 29 m and 314 m past the
+  passenger (a slow queue / a dense stream in the curb lane).
+Now:
+- For the last 150 m before a pickup (TRIP_END_CURB_LANE_METERS, from
+  the last intersection before it) the car gets into the curb lane and
+  stays behind slow traffic there instead of passing it, like a driver
+  about to stop for someone at the curb.
+- Curb lane still full near the passenger: it slows down with the
+  blinker before their spot and merges into the first gap. Only after
+  20 s (TRIP_END_MERGE_WAIT_SECONDS) does it go on to the next free
+  spot, and says so:
+    No gap in the curb lane for 20 s: on to the next free spot (the
+    passenger walks over to it).
+- A passenger who gets stuck walking to the car steps round the
+  obstacle instead of jumping to the car. A step up onto a curb only
+  within 2.5 m (WALKER_MAX_STEP_UP_METERS).
+- "The car stops N m from the waiting passenger; they walk over to it."
+  is printed once, no longer over and over.
+Result (fake CARLA): stops within about 1 m of the passenger in every
+case, even with cars 18 m apart in the curb lane. In the densest case
+it stands in the next lane for at most about 7 s waiting for a gap, and
+never comes closer than 0.9 m to another car.
+
+
+--------------------------------------------------------------------------
+6. STOP SIGNS  (b5e08ca)
+--------------------------------------------------------------------------
+What I saw: the car does not stop at stop signs.
+Causes:
+- The AV left the slowing down for the stop line to CARLA's driving
+  agent (BasicAgent), which brakes only gently, and a stop sign counted
+  as done once the front of the car was in the intersection. In the
+  fake world it rolled through from 35 mph (with weaker agent braking
+  also from 15 and 25 mph).
+- A traffic light near the intersection - even one for another road -
+  made the AV treat it as a traffic-light intersection and ignore its
+  own stop sign.
+Now:
+- The AV brakes for the stop line itself, starting early enough at any
+  speed (it looks further ahead the faster it goes; at least 35 m,
+  INTERSECTION_LOOKAHEAD_METERS). Full stop just before the line, 1.5 m
+  before the intersection (STOP_LINE_SETBACK_METERS), stands 2 s
+  (STOP_SIGN_WAIT_SECONDS), then goes when it is its turn (right of way
+  as before).
+- Fake CARLA: full stop at the line from 15, 25 and 35 mph, with normal
+  and with weak agent braking.
+- Over the line before standing still: it still stops, up to 3 m in
+  (STOP_SIGN_LATE_STOP_METERS), and says:
+    Could not stop at the stop sign in time (N m/s at the
+    intersection).
+- Only a light for the AV's own road counts (within 15 m before the
+  intersection, facing its way).
+
+
+--------------------------------------------------------------------------
+7. STOPPING FOR NOTHING: NOT FIXED YET, LOGGING ADDED  (b5e08ca)
+--------------------------------------------------------------------------
+What I saw: the car stops when there is no cross traffic, no light and
+nothing else to stop for.
+- Cause not found yet. Several things can hold the AV at an
+  intersection (giving way to a car far off at an intersection without
+  signs, a pedestrian near the turn, CARLA's own red-light check, a car
+  blocking the way out), and without my CARLA log it cannot be told
+  which. Instead of guessing, Claude added:
+- Terminal, once per intersection, what the AV makes of it:
+    Intersection N m ahead: <what>; <turning left / turning right /
+    straight on>.
+  <what> = traffic lights | stop sign (stopping at the line) | no stop
+  sign for us, the other roads have them | no signs or lights (giving
+  way to the right).
+- Self-test check "no needless stops": standing over 3 s with nothing
+  near (no car within 20 m, no pedestrian within 15 m, no red light),
+  with the reason the AV gave.
+- What I need to do: when it stops for nothing, note the mode label
+  ("AV mode - <reason>") and send logs/console_<date>_<time>.txt.
+
+
+--------------------------------------------------------------------------
+8. SETTINGS (autosim/settings.py), changes today
+--------------------------------------------------------------------------
+New, quick Pull Over (197f113):
+         QUICK_PULL_OVER True, QUICK_PULL_OVER_DECEL_MPS2 4.5,
+         QUICK_PULL_IN_SPEED_MPH 15, QUICK_PULL_IN_LATERAL_ACCEL_MPS2 2.5,
+         QUICK_PULL_IN_STOP_DECEL_MPS2 3.0, QUICK_REVERSE_SPEED_MPS 1.0.
+New, pickups (b5e08ca):
+         TRIP_END_CURB_LANE_METERS 150, TRIP_END_MERGE_WAIT_SECONDS 20,
+         WALKER_MAX_STEP_UP_METERS 2.5.
+New, stop signs (b5e08ca):
+         STOP_SIGN_LATE_STOP_METERS 3.
+Unchanged, used by today's stop-sign work:
+         STOP_SIGN_WAIT_SECONDS 2, STOP_SIGN_DECELERATION_MPS2 2,
+         STOP_LINE_SETBACK_METERS 1.5, INTERSECTION_LOOKAHEAD_METERS 35
+         (now the least it looks ahead; more when fast).
+
+
+--------------------------------------------------------------------------
+9. TESTS AND SELF-TEST
+--------------------------------------------------------------------------
+- Reroute (2f5f009): tests/test_map_reroute.py - a click on a point
+  takes it away at once; Go uses the route and Return leaves; Go waits
+  for a route and says why; dragging still moves the map and Esc
+  leaves. tests/test_operator_commands.py - remove a point, leave, a
+  point off the roads.
+- Pickup after a route change (e901eed): tests/test_waypoint_reroute.py
+  and tests/test_realistic_driving.py - a new way during a pickup still
+  ends where the passenger waits; no road back -> they wait at the new
+  end looking the same.
+- Quick Pull Over (197f113), tests/test_realistic_driving.py: hazards
+  at once and at the curb in seconds (from the curb lane and the next
+  lane); hazards go off once back in the lane (Resume at each stage;
+  my own hazards stay on); the pull-over at a trip end stays careful.
+- Pickups (b5e08ca), tests/test_realistic_driving.py: traffic in the
+  curb lane (cars 18-40 m apart) -> stops beside the passenger; slow
+  traffic -> stays behind it; gets into the curb lane before the trip
+  end; a stuck passenger steps round and never jumps far.
+- Stop signs (b5e08ca), tests/test_realistic_driving.py: full stop at
+  the line from 15 / 25 / 35 mph, normal and weak agent braking; a light
+  near the intersection does not hide its stop sign; each intersection
+  is described once in the log.
+- tests/fake_carla.py: the agent's gentle braking is now a value
+  (AGENT_DECEL), so tests can try weaker braking.
+- The new tests fail on the old code and pass on the new (stop signs: 6
+  of 8 failed before; pickups: 6 of 8).
+- tools/carla_selftest.py now also reports / checks:
+    * "the passenger who waits is the one picked up (never replaced)"
+      (e901eed);
+    * seconds from Pull Over to standing at the curb (typical, quickest,
+      longest); check: hazard lights on at the press (197f113);
+    * check: the AV stops beside the waiting passenger (within 8 m) at
+      every pickup (b5e08ca);
+    * "Stop signs driven through: N, with a full stop (under 1 mph): M";
+      check: a full stop at every stop sign (b5e08ca);
+    * "AV standing over 3 s with nothing near ..."; check: no needless
+      stops (b5e08ca).
+
+STILL REPORTED AT END OF DAY:
+- The AV stops at intersections with nothing coming: cause not found
+  yet, logging added (section 7).
+- b5e08ca (pickups beside the passenger, stop signs) not tried in CARLA
+  yet.
+- The "failed to destroy actor" lines still print (harmless, see 12/14
+  section 8); the 2-line fix is still waiting for my OK.
+
+
+--------------------------------------------------------------------------
+TODO / NEXT TIME
+--------------------------------------------------------------------------
+[ ] git pull on each computer (main is at b5e08ca). Restart CarlaUE4.
+[ ] Stop signs: a full stop at the line every time, about 2 s, then go?
+    Copy any "Could not stop at the stop sign in time" lines.
+[ ] Stops for nothing: note the "AV mode - <reason>" label at that
+    moment and the "Intersection N m ahead: ..." line before it; send
+    the newest logs/console_*.txt.
+[ ] Several pickups in a row in heavy traffic: does the car get into the
+    curb lane early and stop right beside the passenger? Does the blue
+    point stay where the person is? Copy any "No gap in the curb lane
+    ...", "The car stops N m from the waiting passenger ..." or "New
+    way: ..." lines.
+[ ] Pull Over: hazards at once, firm braking, at the curb in a few
+    seconds? Curb lined with parked cars: backs into the first space,
+    never stops in a lane? Hazards off after Resume once back in lane?
+[ ] Reroute: Return under Reroute, a click removes a point, a red
+    point's reason in the Actions corner.
+[ ] Decide: keep Go, or change the route as soon as a point is clicked?
+[ ] python tools/carla_selftest.py -> send selftest_report.txt and the
+    newest logs/console_*.txt (it now checks stop signs, needless stops,
+    pickup distance and Pull Over time).
+[ ] Decide: the 2-line fix for the "failed to destroy actor" lines?
+[ ] Still open from 12/14 (if not done yet): map drag / wheel zoom /
+    Center; pedestrians crossing; moving pop-ups; background traffic in
+    lock-step; police_blockage "Take detour"; README Python note; better
+    "NOT CONNECTED" message.
+==========================================================================
