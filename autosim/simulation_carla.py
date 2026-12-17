@@ -569,7 +569,12 @@ class CarlaSimulation(Simulation):
                 name = self.actor_names.get(blocking.id) or _describe(blocking)
                 self.soft_stop("Obstacle detected ahead: {}".format(name))
                 return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
-        held = self._traffic_rules(cap_kmh=self._pull_over_speed_cap_kmh() if pulling_over else None)
+        cap_kmh = self._pull_over_speed_cap_kmh() if pulling_over else None
+        if not pulling_over and self._curb_lane_before_trip_end() is not None:
+            merge = self._merge_speed()         # into the curb lane before the trip end: line up with a gap
+            if merge is not None:
+                cap_kmh = merge * 3.6
+        held = self._traffic_rules(cap_kmh=cap_kmh)
         if held is not None:
             self._blocked_since = None
             return held
@@ -1122,9 +1127,13 @@ class CarlaSimulation(Simulation):
             except (AttributeError, RuntimeError):
                 pass
             entry_m = route.cumulative[start]
-            signalized = any(light.distance(center) < radius + 12.0 for light in self._light_locations)
+            # Traffic lights: one that controls our way in -- or, if none is found for it, any
+            # light at this intersection (and no stop sign on our way in: a light standing near
+            # it, for the next intersection, used to hide our stop sign).
+            lit = self._light_on_approach(before)
+            near_light = any(light.distance(center) < radius + 12.0 for light in self._light_locations)
             stop_m = None
-            if not signalized:
+            if not lit:
                 for zone, lane_yaw in self._stop_signs:
                     if zone.distance(before.transform.location) > 25.0:
                         continue
@@ -1133,6 +1142,7 @@ class CarlaSimulation(Simulation):
                     if entry_m - 25.0 <= zone_m <= entry_m + 1.0 and abs(lateral) < 4.0 and abs(heading) < 45.0:
                         stop_m = entry_m - settings.STOP_LINE_SETBACK_METERS
                         break
+            signalized = lit or (near_light and stop_m is None)
             exit_m = route.cumulative[index] if index < len(waypoints) else route.end_distance
             others_stop = not signalized and stop_m is None and any(
                 zone.distance(center) < radius + 25.0 for zone, _ in self._stop_signs)
@@ -1149,10 +1159,18 @@ class CarlaSimulation(Simulation):
             old = previous.get(round(junction["entry_m"], 1))
             if old is not None:
                 for key in ("stopped_at", "stop_done", "cleared", "waiting_since", "arrived_at", "arrivals",
-                            "light", "red_stop_at"):
-                    junction[key] = old[key]
+                            "light", "red_stop_at", "stopping", "announced"):
+                    if key in old:
+                        junction[key] = old[key]
         self._junctions, self._junctions_route = junctions, route
         return junctions
+
+    def _light_on_approach(self, before) -> bool:
+        """Does a traffic light control the lane(s) leading into an intersection at ``before``
+        (its stop line within 15 m, facing the same way)?"""
+        location, yaw = before.transform.location, before.transform.rotation.yaw
+        return any(stop.distance(location) < 15.0 and abs((stop_yaw - yaw + 180.0) % 360.0 - 180.0) < 45.0
+                   for _, stop, stop_yaw in self._light_stops)
 
     def _traffic_rules(self, cap_kmh: Optional[float] = None) -> Optional[Any]:
         """Speed limit, stop signs and right of way.  A braking control while a rule holds the car, else None.
@@ -1168,10 +1186,13 @@ class CarlaSimulation(Simulation):
             if limit and limit > 0:
                 desired_kmh = min(desired_kmh, limit)
         front = self.state.route_traveled_m + self.ego.bounding_box.extent.x
-        # The intersection ahead, or the one we are in (watched until we are out of it).
+        speed = self.state.speed_mps
+        # The intersection ahead (from far enough to stop at its line gently), or the one we
+        # are in (watched until we are out of it).
+        lookahead = max(settings.INTERSECTION_LOOKAHEAD_METERS,
+                        speed * speed / (2.0 * settings.STOP_SIGN_DECELERATION_MPS2) + 10.0)
         junction = next((j for j in self._route_junctions()
-                         if j["entry_m"] <= front + settings.INTERSECTION_LOOKAHEAD_METERS
-                         and front < j["exit_m"] + 1.0), None)
+                         if j["entry_m"] <= front + lookahead and front < j["exit_m"] + 1.0), None)
         if self._red_turn is not None and junction is not self._red_turn:
             self._red_turn = None                       # through the right turn on red: obey lights again
             self._agent_ignores_lights(False)
@@ -1180,22 +1201,47 @@ class CarlaSimulation(Simulation):
             return None
         now = time.monotonic()
         stopped = self.state.speed_mph < settings.STOPPED_SPEED_MPH
+        if not junction.get("announced"):
+            junction["announced"] = True                   # (what the AV makes of it, for the log)
+            print("[carla] Intersection {:.0f} m ahead: {}; {}.".format(
+                max(0.0, junction["entry_m"] - front),
+                "traffic lights" if junction["signalized"] else
+                "stop sign (stopping at the line)" if junction["stop_m"] is not None and settings.OBEY_STOP_SIGNS else
+                "no stop sign for us, the other roads have them" if junction["others_stop"] else
+                "no signs or lights (giving way to the right)",
+                "turning left" if junction["turn"] < -30.0 else "turning right" if junction["turn"] > 30.0
+                else "straight on"))
         if not junction["signalized"]:
             if junction["stop_m"] is not None or not junction["others_stop"] or abs(junction["turn"]) > 30.0:
                 desired_kmh = min(desired_kmh, settings.INTERSECTION_APPROACH_SPEED_MPH * MPH_TO_KMH)
             stop_sign = settings.OBEY_STOP_SIGNS and junction["stop_m"] is not None
-            if front > junction["entry_m"]:
-                junction["stop_done"] = True            # already in it (e.g. the operator sent it on)
+            # Already in it (e.g. the operator sent it on): no stop.  Coming up to the stop sign
+            # and over the line before standing still: a late stop just inside still beats none
+            # (it used to drive on as soon as its front was in the intersection: no stop at all).
+            late = settings.STOP_SIGN_LATE_STOP_METERS if stop_sign and junction.get("stopping") else 0.0
+            if front > junction["entry_m"] + late and not junction["stop_done"]:
+                if late and junction["stopped_at"] is None:
+                    print("[carla] Could not stop at the stop sign in time ({:.1f} m/s at the intersection).".format(
+                        speed))
+                junction["stop_done"] = True
             if settings.YIELD_AT_INTERSECTIONS:
                 self._track_arrivals(junction, now)     # from the start, so earlier arrivals keep their turn
             if stop_sign and not junction["stop_done"]:
+                junction["stopping"] = True
                 to_line = junction["stop_m"] - front
-                desired_kmh = min(desired_kmh, max(3.0, math.sqrt(
-                    2.0 * settings.STOP_SIGN_DECELERATION_MPS2 * max(0.0, to_line)) * 3.6))
-                if to_line <= 1.0:
-                    if not stopped:
+                decel = settings.STOP_SIGN_DECELERATION_MPS2
+                desired_kmh = min(desired_kmh, max(3.0, math.sqrt(2.0 * decel * max(0.0, to_line)) * 3.6))
+                if to_line > 1.0:
+                    needed = speed * speed / (2.0 * (to_line - 0.5))
+                    if needed > decel and speed > 0.5:
+                        # BasicAgent slows down gently (brake <= 0.3) and late: brake for the
+                        # line ourselves when it is not slowing down enough to stop there.
                         self.state.waiting_for = "stop sign"
-                        return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE)
+                        return carla.VehicleControl(throttle=0.0, brake=min(1.0, max(0.2, needed / 7.0)))
+                elif not stopped:
+                    self.state.waiting_for = "stop sign"
+                    return carla.VehicleControl(throttle=0.0, brake=settings.SOFT_STOP_BRAKE if to_line > -0.5 else 0.8)
+                if to_line <= 1.0:
                     if junction["stopped_at"] is None:
                         junction["stopped_at"] = now
                         print("[carla] Stopped at a stop sign.")
@@ -2394,7 +2440,32 @@ class CarlaSimulation(Simulation):
             merge = self._merge_speed()
             if merge is not None:
                 cap = merge                                # (the spot moves on until it is in that lane)
+                wait = self._wait_before_trip_end_spot(park)
+                if wait is not None:
+                    cap = min(cap, wait)                   # (... but not past the waiting passenger)
         return min(self.target_speed_mph * MPH_TO_MPS, cap) * 3.6
+
+    def _wait_before_trip_end_spot(self, park: Dict[str, Any]) -> Optional[float]:
+        """Moving over through traffic for the spot beside the waiting passenger (the trip's
+        end): the speed (m/s) that stops the car before that spot, with room to move over --
+        it waits there with the blinker for a gap (TRIP_END_MERGE_WAIT_SECONDS at most)
+        rather than drive on past them.  None: not such a spot, or waited long enough."""
+        near, spot = park.get("near_m"), park["spot"]
+        lanes_to_go = spot["lanes"] - self.lane_offset
+        if near is None or lanes_to_go <= 0 or park.get("merge_wait_over") or \
+                abs(spot["route_m"] - near) > settings.ROUTE_END_SPOT_WINDOW_METERS:
+            return None
+        if self.state.speed_mps < 0.3:
+            now = time.monotonic()
+            since = park.setdefault("merge_wait_since", now)
+            if now - since > settings.TRIP_END_MERGE_WAIT_SECONDS:
+                park["merge_wait_over"] = True
+                print("[carla] No gap in the curb lane for {:.0f} s: on to the next free spot{}.".format(
+                    now - since, " (the passenger walks over to it)" if self.route_end_action == "pickup" else ""))
+                return None
+            self.state.waiting_for = "a gap in the curb lane"
+        stop_at = spot["start_m"] - lanes_to_go * (self._lane_change_length() + 6.0) - 1.0
+        return math.sqrt(2.0 * settings.PULL_OVER_DECEL_MPS2 * max(0.0, stop_at - self.state.route_traveled_m))
 
     def _merge_speed(self) -> Optional[float]:
         """Moving over to the curb lane through traffic, like a driver: the speed (m/s) that
@@ -4771,6 +4842,9 @@ class CarlaSimulation(Simulation):
         if self.route is None:
             return 0
         waypoint = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
+        curb = self._curb_lane_before_trip_end()
+        if curb is not None:
+            return curb
         if settings.KEEP_RIGHT:
             _, right = _rightmost_lane(waypoint)
             for lanes in range(right, 0, -1):
@@ -4785,6 +4859,21 @@ class CarlaSimulation(Simulation):
                 break
             lanes += -1 if lanes > 0 else 1
         return lanes
+
+    def _curb_lane_before_trip_end(self) -> Optional[int]:
+        """Near where the trip ends (within TRIP_END_CURB_LANE_METERS, past the last
+        intersection before it): the curb lane (lanes right of the route's lane), like a
+        driver about to stop for someone waiting at the curb.  Else None."""
+        if not settings.TRIP_END_CURB_LANE_METERS or self.route is None or self.route_finishing:
+            return None
+        traveled = self.state.route_traveled_m
+        if not 0.0 < self.destination_m - traveled <= settings.TRIP_END_CURB_LANE_METERS:
+            return None
+        waypoints = self.route.waypoints
+        here = min(self.route_index, len(waypoints) - 1)
+        if any(waypoint.is_junction for waypoint in waypoints[here:self.route.index_at(self.destination_m) + 1]):
+            return None                                    # (the lane the intersection needs, first)
+        return _rightmost_lane(waypoints[here])[1]
 
     def _manage_lanes(self, hazard_vehicle: Optional[Any]) -> None:
         """AV mode: pass a stopped car in the next lane going our way (and stay in that lane);
@@ -4820,6 +4909,8 @@ class CarlaSimulation(Simulation):
             return
         if now - self._stuck_behind_since < settings.OVERTAKE_AFTER_SECONDS or self.lane_target != self.lane_offset:
             return
+        if self._curb_lane_before_trip_end() is not None and _speed_of(hazard_vehicle) > 0.5:
+            return              # (just before the trip end: stay behind slow traffic in the curb lane)
         waypoint = self.route.waypoints[min(self.route_index, len(self.route.waypoints) - 1)]
         for side in (-1, 1):                          # left lane first, else a free lane on the right
             lane = _lanes_over(waypoint, self.lane_offset + side, driving_only=True)
@@ -4974,19 +5065,31 @@ class CarlaSimulation(Simulation):
     def _walk_step(self, walker, target, speed: float, progress: Dict[str, Any]) -> bool:
         """Walk ``walker`` toward ``target``; True once there.  Getting no closer for
         WALKER_NO_PROGRESS_SECONDS (a curb, a pole, the car's door): first a jump, then
-        a step straight up onto the target point, as a person would."""
+        -- within a step of the target -- a step straight up onto it, as a person would;
+        further away, a few steps to the side (round a pole, a bin) and on again: never
+        a jump across the street to it (that looked like someone appearing by magic)."""
         now, here = time.monotonic(), walker.get_location()
         distance = math.hypot(target.x - here.x, target.y - here.y)
         if distance < 0.3:
             walker.apply_control(carla.WalkerControl(carla.Vector3D(0, 0, 0), 0.0))
             return True
+        toward = carla.Vector3D((target.x - here.x) / distance, (target.y - here.y) / distance, 0.0)
+        if now < progress.get("aside_until", 0.0):
+            side = progress["aside"]
+            walker.apply_control(carla.WalkerControl(
+                carla.Vector3D(0.5 * toward.x - side * toward.y, 0.5 * toward.y + side * toward.x, 0.0), speed))
+            return False
         if distance < progress.get("best", float("inf")) - 0.2:
             progress.update(best=distance, since=now)
         elif now - progress.setdefault("since", now) > settings.WALKER_NO_PROGRESS_SECONDS:
             if not progress.get("jumped"):
                 progress.update(jumped=True, since=now)
-                walker.apply_control(carla.WalkerControl(
-                    carla.Vector3D((target.x - here.x) / distance, (target.y - here.y) / distance, 0.0), speed, True))
+                walker.apply_control(carla.WalkerControl(toward, speed, True))
+                return False
+            if distance > settings.WALKER_MAX_STEP_UP_METERS:
+                side = -progress.get("aside", -1.0)            # (the other side each time)
+                progress.update(aside=side, aside_until=now + 1.5, since=now + 1.5, jumped=False,
+                                best=float("inf"))
                 return False
             walker.set_location(carla.Location(target.x, target.y, target.z + SPAWN_HEIGHT["walker"]))
             walker.apply_control(carla.WalkerControl(carla.Vector3D(0, 0, 0), 0.0))
@@ -5202,9 +5305,11 @@ class CarlaSimulation(Simulation):
                 pickup.update(meet_m=spot_m, progress={},
                               meet=target if walker.get_location().distance(target) >
                               settings.PASSENGER_MEETS_CAR_METERS else None)
-                if pickup["meet"] is not None:
+                away = walker.get_location().distance(target)
+                if pickup["meet"] is not None and abs(away - pickup.get("said_m", -99.0)) >= 10.0:
+                    pickup["said_m"] = away                # (once, not for every metre the stop moves on)
                     print("[carla] The car stops {:.0f} m from the waiting passenger; they walk over to it.".format(
-                        walker.get_location().distance(target)))
+                        away))
         target = pickup.get("meet")
         if target is not None and self._walk_step(walker, target, settings.PASSENGER_HURRY_SPEED_MPS,
                                                    pickup.setdefault("progress", {})):
@@ -6007,6 +6112,15 @@ def _time_inside(lateral: float, across: float, low: float, high: float) -> Opti
     if across > 0.0:
         return None if lateral > high else (max(0.0, (low - lateral) / across), (high - lateral) / across)
     return None if lateral < low else (max(0.0, (lateral - high) / -across), (lateral - low) / -across)
+
+
+def _speed_of(actor) -> float:
+    """An actor's speed (m/s); 0 if it cannot be read."""
+    try:
+        velocity = actor.get_velocity()
+        return math.hypot(velocity.x, velocity.y)
+    except (AttributeError, RuntimeError):
+        return 0.0
 
 
 def _rightmost_lane(waypoint):

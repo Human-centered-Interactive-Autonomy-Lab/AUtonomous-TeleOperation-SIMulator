@@ -991,6 +991,181 @@ def test_the_passenger_walks_to_the_car_when_their_spot_is_taken(fake_carla_modu
     assert sim.state.trip_leg == "destination"
 
 
+def stop_sign_ahead(sim, x):
+    """An intersection with a stop sign for the AV from x (along the fake road) to x + 20."""
+    entry = sim.route.project(x, 5.25)[0]
+    junction = {"entry_m": entry, "exit_m": entry + 20.0, "center": fake.Location(x + 10.0, 5.25), "radius": 10.0,
+                "id": 77, "entry_yaw": 0.0, "entry_wp": sim.route.waypoints[sim.route.index_at(entry - 2.0)],
+                "others_stop": False, "light": None, "red_stop_at": None, "turn": 0.0, "signalized": False,
+                "stop_m": entry - settings.STOP_LINE_SETBACK_METERS, "stopped_at": None, "stop_done": False,
+                "cleared": False, "waiting_since": None, "arrived_at": None, "arrivals": {}}
+    sim._route_junctions = lambda: [junction]
+    return junction
+
+
+@pytest.mark.parametrize("mph", [15.0, 25.0, 35.0])
+@pytest.mark.parametrize("agent_decel", [2.0, 1.0])
+def test_a_full_stop_at_the_stop_line(fake_carla_module, monkeypatch, mph, agent_decel):
+    """At a stop sign the AV comes to a full stop before the intersection and stands there
+    -- from any speed, even when CARLA's BasicAgent slows down only gently (it used to roll
+    over the line, and once its front was in the intersection it drove on: no stop at all)."""
+    clock = fake_carla_module
+    monkeypatch.setattr(fake_carla.Ego, "AGENT_DECEL", agent_decel)
+    sim, world, ego = make(clock, av_x=0.0, speed=mph * 0.447)
+    sim.target_speed_mph = mph
+    stop_sign_ahead(sim, 100.0)
+    stood, first_stop = 0.0, None
+    for _ in range(int(30 / DT)):
+        run(sim, world, ego, clock, DT)
+        front = ego.loc.x + ego.bounding_box.extent.x
+        if ego.v < 0.05:
+            stood += DT
+            first_stop = front if first_stop is None else first_stop
+        if front > 120.0:
+            break
+    assert first_stop is not None and first_stop < 100.0, ("stopped before the intersection", first_stop)
+    assert first_stop > 100.0 - settings.STOP_LINE_SETBACK_METERS - 2.0, ("at the line, not far before", first_stop)
+    assert stood >= settings.STOP_SIGN_WAIT_SECONDS, stood
+    assert ego.loc.x > 110.0, "then it goes on"
+
+
+def test_a_traffic_light_near_the_intersection_does_not_hide_its_stop_sign(fake_carla_module):
+    """A traffic light standing near an intersection (it is for the next one) and a stop
+    sign on the AV's way in: the AV stops at the stop sign (it used to take the intersection
+    for one with lights -- and then neither stopped nor found a light for itself)."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=9.0)
+    for waypoint in sim.route.waypoints:
+        waypoint.is_junction = 100.0 <= waypoint.transform.location.x <= 120.0
+    sim._stop_signs = [(fake.Location(96.0, 5.25), 0.0)]          # its zone: just before the line
+    sim._light_locations = [fake.Location(128.0, 12.0)]          # the next intersection's light
+    sim._light_stops = []
+    sim._junctions_route = None
+    junction = next(j for j in sim._route_junctions() if j["entry_m"] > sim.state.route_traveled_m)
+    assert junction["stop_m"] is not None and not junction["signalized"], junction
+    sim._light_stops = [(None, fake.Location(98.0, 5.25), 0.0)]  # a light for our way in after all
+    sim._junctions_route = None
+    junction = next(j for j in sim._route_junctions() if j["entry_m"] > sim.state.route_traveled_m)
+    assert junction["signalized"] and junction["stop_m"] is None, junction
+
+
+def test_each_intersection_is_described_once_in_the_log(fake_carla_module, capsys):
+    """What the AV makes of an intersection (lights, stop sign, none) is in the console log
+    once, as it comes up -- to tell why it stopped there, or did not."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=11.0)
+    stop_sign_ahead(sim, 100.0)
+    run(sim, world, ego, clock, 20.0)
+    out = capsys.readouterr().out
+    assert out.count("Intersection ") == 1 and "stop sign (stopping at the line); straight on" in out, out
+
+
+def drive_to_the_pickup(clock, lane=-2, npcs=(), seconds=150.0):
+    """From the curb, the next pickup 200 m on (the AV in ``lane``, 25 mph, ``npcs``) until
+    it stops for the passenger: (sim, ego, passenger's x, furthest x before that, closest
+    gap to any car, seconds standing still in a lane left of the curb lane)."""
+    sim, world, ego = make(clock, av_x=0.0, speed=0.0, lane=lane, npcs=npcs)
+    sim.mode = DrivingMode.ROUTE_COMPLETE
+    sim.target_speed_mph = 25.0
+    sim._passenger_ids = lambda: set()
+    waiting = []
+    sim._spawn_waiting_passenger = lambda look="": waiting.append(
+        sim.route.waypoints[sim.route.index_at(sim.destination_m)].transform.location.x)
+    sim._start_boarding = lambda: None
+    assert sc.CarlaSimulation.start_next_trip(sim, 200.0, 300.0)
+    furthest, closest, stood = 0.0, 99.0, 0.0
+    for _ in range(int(seconds / DT)):
+        closest = min(closest, run(sim, world, ego, clock, DT))
+        if sim.mode == DrivingMode.PICKING_UP:
+            break
+        furthest = max(furthest, ego.loc.x)
+        if abs(ego.v) < 0.1 and ego.loc.y < 3.5:
+            stood += DT
+    return sim, ego, waiting[0], furthest, closest, stood
+
+
+@pytest.mark.parametrize("spacing, flow", [(18.0, 9.0), (26.0, 9.0), (18.0, 4.0), (40.0, 9.0)])
+def test_pickup_through_traffic_in_the_curb_lane_stops_beside_the_passenger(fake_carla_module, spacing, flow):
+    """The AV comes along the lane next to the curb lane, which is full of traffic: it gets
+    over in time (lining up with a gap), never drives past the waiting passenger, and stops
+    right beside them.  (It used to drive on beside the traffic looking for a gap -- the stop
+    moving on with it, 300 m past the passenger in dense traffic -- and the passenger then
+    "got in" far behind it.)"""
+    clock = fake_carla_module
+    stream = [(-2, -100.0 + spacing * k, flow) for k in range(20)]
+    sim, ego, waiting, furthest, closest, stood = drive_to_the_pickup(clock, lane=-1, npcs=stream)
+    assert sim.mode == DrivingMode.PICKING_UP, (sim.mode, sim.stop_reason)
+    assert abs(ego.loc.x - waiting) < 3.0, ("beside the passenger", ego.loc.x, waiting)
+    assert furthest < waiting + 3.0, ("never past them", furthest, waiting)
+    assert closest > 0.5, closest
+    assert stood < 10.0, ("hardly standing in the street for a gap", stood)
+
+
+def test_pickup_behind_slow_traffic_stays_behind_it_and_stops_at_the_passenger(fake_carla_module, capsys):
+    """Slow cars in the curb lane just before the pickup: the AV does not pass them on the
+    left (it would end up in the wrong lane at the passenger and drive past them) -- it
+    stays behind them and stops beside the passenger."""
+    clock = fake_carla_module
+    queue = [(-2, 60.0 + 9.0 * k, 3.0) for k in range(6)]
+    sim, ego, waiting, furthest, closest, stood = drive_to_the_pickup(clock, npcs=queue)
+    assert sim.mode == DrivingMode.PICKING_UP, (sim.mode, sim.stop_reason)
+    assert abs(ego.loc.x - waiting) < 3.0, ("beside the passenger", ego.loc.x, waiting)
+    assert "Passing a stopped / slow" not in capsys.readouterr().out
+    assert closest > 0.5, closest
+
+
+def test_the_av_gets_into_the_curb_lane_before_the_trip_end(fake_carla_module):
+    """In the lane next to the curb lane, the AV moves over in good time before the pickup
+    (within the last TRIP_END_CURB_LANE_METERS) -- not first when it starts to pull over."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock, av_x=0.0, speed=0.0, lane=-1)
+    sim.mode = DrivingMode.ROUTE_COMPLETE
+    sim._spawn_waiting_passenger = lambda look="": None
+    sim._start_boarding = lambda: None
+    assert sc.CarlaSimulation.start_next_trip(sim, 300.0, 300.0)
+    destination = sim.destination_m - 20.0              # (the route starts 20 m behind the AV)
+    run(sim, world, ego, clock, 60.0, until=lambda: ego.loc.y > 5.0 or sim.mode != DrivingMode.AUTONOMOUS)
+    assert ego.loc.y > 5.0 and sim.mode == DrivingMode.AUTONOMOUS, (ego.loc.y, sim.mode)
+    assert destination - settings.TRIP_END_CURB_LANE_METERS - 5.0 < ego.loc.x < destination - 80.0, \
+        (ego.loc.x, destination)
+
+
+class StuckWalker:
+    """A pedestrian against something they cannot walk through (a pole, a corner)."""
+
+    def __init__(self, x, y):
+        self.loc, self.moved_to, self.controls = fake.Location(x, y), [], []
+
+    def get_location(self):
+        return self.loc
+
+    def apply_control(self, control):
+        self.controls.append(control)
+
+    def set_location(self, location):
+        self.moved_to.append(location)
+        self.loc = fake.Location(location.x, location.y)
+
+
+@pytest.mark.parametrize("away, steps_up", [(20.0, False), (2.0, True)])
+def test_a_stuck_passenger_steps_round_it_and_never_jumps_far(fake_carla_module, away, steps_up):
+    """Stuck on the way to the car: within a step of where they go, they step up onto it
+    (a curb, the car's door); further away they step aside and try again -- never put down
+    20 m on (that looked like someone getting in by magic, far from where they were)."""
+    clock = fake_carla_module
+    sim, world, ego = make(clock)
+    walker, progress = StuckWalker(0.0, 11.0), {}
+    target = fake.Location(away, 11.0)
+    for _ in range(int(10.0 / DT)):
+        clock[0] += DT
+        if sc.CarlaSimulation._walk_step(sim, walker, target, 1.4, progress):
+            break
+    assert bool(walker.moved_to) == steps_up, walker.moved_to
+    if not steps_up:
+        sideways = [c for c in walker.controls if abs(c.throttle.y) > 0.5]
+        assert sideways, "steps aside to get round it"
+
+
 def test_a_new_route_while_the_passenger_waits_still_ends_at_them(fake_carla_module):
     """A new way during a pickup (a detour, or the way the AV's lane goes when it cannot get
     into a turn's lane) still ends where the passenger waits: they stay there, and nobody

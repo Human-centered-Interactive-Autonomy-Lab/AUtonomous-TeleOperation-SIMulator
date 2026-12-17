@@ -17,6 +17,10 @@ and measures what matters for realism:
     one waiting is the one picked up (a route change never puts someone new elsewhere),
   * pedestrians: how often the AV braked for one crossing / in the road, and how close
     any came to the moving AV,
+  * stop signs (CARLA's own, whatever the AV makes of them): whether the AV came to a full
+    stop at each one it drove through,
+  * the AV standing still for over 3 s with no car within 20 m and no pedestrian within
+    15 m (not at a stop sign or a red light): a needless stop, and why it stood,
   * routes: whether any route passes its own end (the map's circle) and comes back to
     it later (e.g. by going round a block),
   * Reroute through a point on the map (as the operator does it: one click on a road off
@@ -114,7 +118,11 @@ def main() -> int:
     last_spot = {}                   # npc id -> where it was last tick
     in_view = []                     # background cars that vanished / jumped where the cameras could see
     av_waits = {}                    # waiting_for -> longest (s)
-    av_wait_since = None
+    av_wait_since = None             # (since, why, nothing near then?)
+    needless = []                    # (seconds stood, why) with nothing near the AV
+    stop_zones = _stop_sign_zones(world, sim.map)
+    at_stop = {}                     # stop sign (index) the AV is at -> slowest it went there (mph)
+    stop_signs = []                  # (seconds, slowest mph) for every stop sign the AV drove through
     pickups = []                     # metres from the waiting passenger where the AV stopped for them
     boarded_at = []                  # metres from the AV the passenger was when they got in
     boarding_gap = None
@@ -262,14 +270,25 @@ def main() -> int:
         if sim.mode == DrivingMode.ROUTE_COMPLETE:
             sim.start_next_trip(150.0, 400.0)
 
-        # The AV standing for a long time, and why.
+        # The AV standing for a long time, and why; with nothing near it: a needless stop.
         if state.speed_mph < 0.5 and sim.mode == DrivingMode.AUTONOMOUS:
             if av_wait_since is None:
-                av_wait_since = (now, state.waiting_for or "?")
+                av_wait_since = (now, state.waiting_for or "?", _nothing_near(sim, world))
             reason = av_wait_since[1]
             av_waits[reason] = max(av_waits.get(reason, 0.0), now - av_wait_since[0])
         else:
+            if av_wait_since is not None and av_wait_since[2] and now - av_wait_since[0] > 3.0 and \
+                    av_wait_since[1] not in ("stop sign", "red light"):
+                needless.append((now - av_wait_since[0], av_wait_since[1]))
             av_wait_since = None
+        # Stop signs (CARLA's): the slowest the AV went while at each one it drove through.
+        ego_transform = sim.ego.get_transform()
+        for k, (center, reach, yaw) in enumerate(stop_zones):
+            away = center.distance(ego_transform.location)
+            if away < reach and abs((ego_transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0) < 45.0:
+                at_stop[k] = min(at_stop.get(k, 99.0), state.speed_mph)
+            elif k in at_stop and away > reach + 3.0:
+                stop_signs.append((now - start, at_stop.pop(k)))
 
         # Background cars: lost, or standing for long.
         alive = {car.id for car in sim._npc_cars}
@@ -373,6 +392,13 @@ def main() -> int:
     per_ten_minutes = npc_collisions / max(options.minutes, 0.1) * 10.0
     say("Background-car collisions: {} ({:.1f} per 10 minutes); CARLA ran {}".format(
         npc_collisions, per_ten_minutes, lockstep))
+    say("Stop signs driven through: {}, with a full stop (under 1 mph): {}{}".format(
+        len(stop_signs), sum(1 for _, mph in stop_signs if mph < 1.0),
+        "  (slowest there: " + ", ".join("{:.0f}s {:.0f} mph".format(t, mph) for t, mph in stop_signs[:10]) + ")"
+        if stop_signs else ""))
+    say("AV standing over 3 s with nothing near (no car within 20 m, no pedestrian within 15 m; not at a stop "
+        "sign or red light): {}{}".format(len(needless), "  (" + ", ".join(
+            "{} {:.0f} s".format(why, t) for t, why in needless[:10]) + ")" if needless else ""))
     say("AV longest waits: " + (", ".join("{} {:.0f} s".format(k, v) for k, v in
                                           sorted(av_waits.items(), key=lambda kv: -kv[1])) or "none"))
     say("")
@@ -391,8 +417,11 @@ def main() -> int:
          all(p["metres"] <= 100.0 for p in pulls if p["result"].startswith("pulled over"))),
         ("hazard lights on at the Pull Over press (quick Pull Over)",
          not settings.QUICK_PULL_OVER or all(p["hazards"] for p in pulls)),
+        ("the AV stops beside the waiting passenger (within 8 m) at every pickup", all(m <= 8.0 for m in pickups)),
         ("every passenger gets to the AV's door to get in (within 3 m)", all(m <= 3.0 for m in boarded_at)),
         ("the passenger who waits is the one picked up (never replaced)", replaced == 0),
+        ("a full stop at every stop sign", all(mph < 1.0 for _, mph in stop_signs)),
+        ("no needless stops (standing over 3 s with nothing near)", not needless),
         ("no pedestrian hit", not any("walker" in entry or "pedestrian" in entry for entry in collision_log)),
         ("no route passes its own end before getting there", not any(routes.values())),
         ("Reroute: a route through the map point, ending where the trip ends",
@@ -439,6 +468,38 @@ def _reroute_through_a_map_point(sim, carla):
                 "applied": applied, "same_end": math.hypot(now_end[0] - end[0], now_end[1] - end[1]) < 3.0,
                 "closest": 99.0}
     return None
+
+
+def _stop_sign_zones(world, carla_map):
+    """CARLA's stop signs: (the middle of the zone in front of each, how near counts as at
+    it, the direction of its lane)."""
+    zones = []
+    for sign in world.get_actors().filter("traffic.stop"):
+        try:
+            box = sign.trigger_volume
+            center = sign.get_transform().transform(box.location)
+            lane = carla_map.get_waypoint(center)
+        except (AttributeError, RuntimeError):
+            continue
+        if lane is not None:
+            zones.append((center, max(box.extent.x, box.extent.y) + 6.0, lane.transform.rotation.yaw))
+    return zones
+
+
+def _nothing_near(sim, world) -> bool:
+    """No other car within 20 m of the AV, no pedestrian within 15 m, and not at a red light."""
+    here = sim.ego.get_location()
+    try:
+        if sim.ego.is_at_traffic_light() and str(sim.ego.get_traffic_light_state()).endswith("Red"):
+            return False
+    except (AttributeError, RuntimeError):
+        pass
+    for vehicle in world.get_actors().filter("vehicle.*"):
+        if vehicle.id != sim.ego.id and vehicle.get_location().distance(here) < 20.0:
+            return False
+    passengers = sim._passenger_ids()
+    return not any(walker.id not in passengers and walker.get_location().distance(here) < 15.0
+                   for walker in world.get_actors().filter("walker.pedestrian.*"))
 
 
 def _passes_its_end(route, destination_m: float) -> bool:

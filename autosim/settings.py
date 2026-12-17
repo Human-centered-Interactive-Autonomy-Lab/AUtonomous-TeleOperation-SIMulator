@@ -320,6 +320,7 @@ YIELD_AT_INTERSECTIONS: bool = True        # right of way at intersections (who 
 STOP_SIGN_WAIT_SECONDS: float = 2.0        # standing still at the stop line before going on
 STOP_SIGN_DECELERATION_MPS2: float = 2.0   # gentle approach to the stop line
 STOP_LINE_SETBACK_METERS: float = 1.5      # stop this far before the intersection begins
+STOP_SIGN_LATE_STOP_METERS: float = 3.0    # over the line before standing still: stop up to this far in
 INTERSECTION_LOOKAHEAD_METERS: float = 35.0
 CURVE_LATERAL_ACCEL_MPS2: float = 2.0    # turns / bends: at most this sideways (a 90-degree city turn ~9 mph)
 CURVE_DECEL_MPS2: float = 1.5           # slow down for a bend this gently
@@ -479,6 +480,14 @@ TRIP_ROOM_AFTER_END_METERS: float = 100.0    # ... and the road past a trip's en
 # over to the curb.  (Right after an intersection it was often too close to stop at:
 # the car drove past the passenger to the next free spot.)
 TRIP_END_AFTER_INTERSECTION_METERS: float = 45.0
+# The last stretch before a trip ends (past the last intersection before it): the AV
+# gets into the curb lane and stays behind slow traffic there, like a driver about to
+# stop for someone waiting at the curb (it used to be in the next lane and drive past them).
+TRIP_END_CURB_LANE_METERS: float = 150.0
+# Still not in the curb lane near the waiting passenger (traffic there): it slows down
+# and waits with the blinker before their spot for a gap -- this long at most, then it
+# takes the next free spot on and they walk over to it.
+TRIP_END_MERGE_WAIT_SECONDS: float = 20.0
 
 # At the end of the route a passenger gets out on the curb side, walks to the
 # sidewalk and away, and disappears.  The route is complete once they are gone.
@@ -500,6 +509,7 @@ WALKER_STUCK_SECONDS: float = 2.0
 # this long (a curb, a pole, the open door) first jumps, then steps up onto
 # the point, instead of walking against it.
 WALKER_NO_PROGRESS_SECONDS: float = 1.5
+WALKER_MAX_STEP_UP_METERS: float = 2.5   # stuck this close to where they go: a step up there; further: round it
 
 # Time budget for a commanded lane change (seconds driving in the old lane
 # first, then the maneuver).

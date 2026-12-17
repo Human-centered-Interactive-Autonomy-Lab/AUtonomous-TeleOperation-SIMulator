@@ -122,8 +122,11 @@ long it stood in the street, how many seconds from the press to standing at
 the curb, and whether the hazard lights came on at the press; lane changes
 (and any in / next to intersections); whether every turn ended in the matching lane; how far each
 pull-over went after Pull Over was pressed, how close to the waiting
-passenger the AV stopped at each pickup and whether the passenger got to its
-door; how often the AV braked for a pedestrian and how close any came to the
+passenger the AV stopped at each pickup (FAIL if more than 8 m) and whether
+the passenger got to its door; every stop sign it drove through and whether it
+came to a full stop there (under 1 mph); any time it stood over 3 s with
+nothing near (no car within 20 m, no pedestrian within 15 m, no red light)
+and the reason it gave; how often the AV braked for a pedestrian and how close any came to the
 moving AV (and any pedestrian hit); a Reroute through a point on the map 60 s in (one
 click on a road off the route, then Go: whether a route through it is found that still
 ends where the trip ends, and whether the AV drives through the point); background cars that disappeared (or vanished or jumped while
@@ -251,7 +254,19 @@ waits on the sidewalk there, and the AV pulls over at the free spot nearest
 them -- before or after, whichever is closer. If that spot is taken by the
 time it gets there and it stops further on, the passenger walks over to it
 along the sidewalk (as a person does when their ride stops a little further
-on). If the route changes on the way (a detour, or the way its lane goes when
+on). For the last 150 m before the pickup (`TRIP_END_CURB_LANE_METERS`,
+from the last intersection before it) the AV gets into the curb lane and stays
+behind slow traffic there instead of passing it, like a driver about to stop
+for someone at the curb -- it used to stay in the next lane, could not get over
+in time and stopped at a free spot far past the passenger, who then appeared
+at the car. If the curb lane is still full near the passenger, it slows down
+with the blinker before their spot and merges into the first gap; only after
+waiting 20 s (`TRIP_END_MERGE_WAIT_SECONDS`) does it go on to the next free
+spot. A passenger who walks to the car and gets stuck (a curb, a pole) steps
+round it; they are no longer moved to the car in one jump. In the fake-traffic
+tests the AV now stops within about 1 m of the passenger even with the curb
+lane full of cars 18 m apart (it used to stop 17-314 m past them). If the
+route changes on the way (a detour, or the way its lane goes when
 it could not get over for a turn), the AV takes that way through the next
 intersection and then the shortest way back round to the passenger: the trip
 still ends where they wait, and they stay there. (Only if no road leads back
@@ -267,6 +282,22 @@ they step out close in front, a gentle slow-down if they are further on -- and
 it waits until they are out of its path. Someone who will be across before it
 gets there, or who walks along the sidewalk, does not make it brake. Someone
 who stays in the road for 30 s makes it ask the operator.
+
+**Intersections**: as it comes up to an intersection the terminal says what
+it sees there and what it will do, once per intersection, e.g.
+`Intersection 42 m ahead: stop sign (stopping at the line); turning right.`
+(or `traffic lights`, `no stop sign for us, the other roads have them`,
+`no signs or lights (giving way to the right)`). At a **stop sign** it comes to
+a full stop 1.5 m before the intersection, stands 2 s
+(`STOP_SIGN_WAIT_SECONDS`), then goes when it is its turn. It now brakes for
+the stop sign itself, starting early enough at any speed (CARLA's driving agent
+brakes only gently and used to roll through it from 35 mph); if it still gets
+over the line, it stops up to 3 m in (`STOP_SIGN_LATE_STOP_METERS`) and says
+so (`Could not stop at the stop sign in time`). A traffic light near the
+intersection but for another road no longer hides the AV's own stop sign. If
+the AV stops at an intersection with nothing coming, note the reason in the
+mode label (`AV mode - <reason>`) and send the console log: it shows what the AV
+saw and what it waited for.
 
 For even more traffic, raise the numbers in the scene's `"traffic"` line
 (Town10 has about 150 spawn points for cars).
@@ -396,8 +427,9 @@ input delays.
 AUTOSIM is under active development. Known limitations:
 
 * The autonomous driving uses CARLA's `BasicAgent`. It follows the route,
-  stops for vehicles and red lights, and AUTOSIM adds stops for props and
-  for pedestrians in or walking into its path. It is not a production-grade
+  stops for vehicles and red lights, and AUTOSIM adds stop signs, right of
+  way at intersections, and stops for props and for pedestrians in or walking
+  into its path. It is not a production-grade
   planner.
 * Hazard lights use CARLA's left and right blinker lights.
 * "Talk to passenger / externally" is a toggle (click to start, click again

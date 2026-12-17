@@ -237,6 +237,7 @@ class Vehicle:
 
 class Ego(Vehicle):
     WHEELBASE, MAX_STEER = 2.9, 70.0          # like CARLA's cars: wheels turn up to 70 deg at steer 1
+    AGENT_DECEL = 2.0                         # BasicAgent slowing to a lower target speed (m/s^2)
 
     def __init__(self, world, lane, x, speed):
         super().__init__(world, lane, x, speed, "vehicle.tesla.model3", "hero")
@@ -277,7 +278,7 @@ class Ego(Vehicle):
         else:
             # BasicAgent's speed controller brakes with at most 0.3 when slowing to a lower
             # target speed: a gentle ~2 m/s^2 (the AV's own brake commands are firmer).
-            self.v = max(speed_target, self.v - 2.0 * dt)
+            self.v = max(speed_target, self.v - self.AGENT_DECEL * dt)
         h = math.radians(self.yaw)
         self.loc = Location(self.loc.x + self.v * math.cos(h) * dt, self.loc.y + self.v * math.sin(h) * dt)
 
