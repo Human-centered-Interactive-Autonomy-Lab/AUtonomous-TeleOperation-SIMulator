@@ -29,11 +29,13 @@ AUTOSIM records what the operator did and when.
   car through it to where the trip ends (the waiting passenger, or the
   destination) is found by itself, the shortest way by road, and drawn in
   orange. More points (numbered in the order clicked) pin down more of the way.
-  **Go** (at the bottom of the map) makes the car take it; **Undo** takes back
-  the last point; **Cancel**, Esc or Reroute again keeps the route as it was.
+  Nothing else covers the map: **Return** and **Go** appear right below
+  Reroute. **Go** makes the car take the route; a click on a point takes it
+  away at once; **Return**, Esc or Reroute again leaves without a new route.
   Dragging the map and the mouse wheel still move and zoom it meanwhile. The
   trip still ends where it did. A point that is not on a road, or that cannot
-  be reached, is shown in red with the reason, and Go waits. A car standing
+  be reached, is shown in red (the reason shows for a few seconds in the
+  Actions corner), and Go waits. A car standing
   still turns around for a point behind it (when the road is wide enough and
   that is much shorter); a moving car goes on and round the block. While the
   operator drives manually, Go sets the route and Resume AV drives it.

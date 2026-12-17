@@ -157,16 +157,19 @@ def test_reroute_places_points_and_go_sends_the_route(clock):
     assert session.counts["reroute_menu"] == session.counts["reroute_point"] == session.counts["reroute"] == 1
 
 
-def test_undo_cancel_and_a_point_off_the_roads(clock):
+def test_remove_a_point_leave_and_a_point_off_the_roads(clock):
     session, car, _ = make(clock)
     press(session, "reroute_menu")
     session.add_route_point(10.0, 20.0)
     session.add_route_point(30.0, 500.0)                        # not on a road
     assert not session.route_edit.plan.ok and "not on a road" in session.route_edit.plan.message
+    assert any("not on a road" in message.text for message in session.feedback_messages), "says why"
     assert not session.confirm_route_edit()
-    session.undo_route_point()
+    session.remove_route_point(1)                               # a click on the red point
     assert session.route_edit.points == [(10.0, 20.0)] and session.route_edit.plan.ok
-    press(session, "reroute_menu")                              # pressed again: cancelled
+    session.remove_route_point(5)                               # (no such point: nothing happens)
+    assert session.route_edit.points == [(10.0, 20.0)] and session.counts["reroute_remove"] == 1
+    press(session, "reroute_menu")                              # pressed again: left, like Return
     assert session.route_edit is None
     frames(session, clock, 0.2)
     assert car.received == [] and session.counts["reroute_cancel"] == 1

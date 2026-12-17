@@ -1,6 +1,7 @@
-"""Reroute on the map: the Reroute button opens no pop-up; clicking roads on the map places
-points (a drag still moves the map), the route through them is drawn, and Go / Undo /
-Cancel at the bottom of the map use it, take back the last point or keep the route."""
+"""Reroute on the map: the Reroute button opens no pop-up and puts no box on the map;
+clicking roads on the map places points (a drag still moves the map), a click on a point
+takes it away, the route through them is drawn, and Return / Go right below Reroute leave
+the tool (the route stays) or use the route."""
 
 import os
 import random
@@ -10,6 +11,7 @@ os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 
 import pygame  # noqa: E402
 import pytest  # noqa: E402
+from pygame import Rect  # noqa: E402
 
 from autosim import settings  # noqa: E402
 from autosim.audio import Audio  # noqa: E402
@@ -84,21 +86,34 @@ def map_at(interface, position):
             interface.map_center[1] + (position[1] - content.centery) / scale)
 
 
-def bar_buttons(interface):
-    """{label: hotspot} of Go / Cancel / Undo: the buttons along the bottom of the map."""
+def reroute_button(interface):
     content = interface._map_content
-    found = sorted((h for h in interface._hotspots if h.layer == 0 and content.contains(h.rect)
-                    and h.rect.bottom > content.bottom - 60 and h.rect.width < content.width // 2),
-                   key=lambda h: -h.rect.x)
-    return dict(zip(("Go", "Cancel", "Undo"), found))
+    return next(h.rect for h in interface._hotspots if h.layer == 0 and h.rect.collidepoint(content.x + 12, content.y + 12))
+
+
+def edit_buttons(interface):
+    """{label: rect} of Return and Go (while rerouting; drawn right below Reroute)."""
+    return dict(interface._route_edit_buttons)
 
 
 def test_reroute_opens_no_popup_and_a_click_places_a_point(screen):
     interface, session, car = setup(screen)
     content = interface._map_content
+    gps_and_scale = screen.subsurface(Rect(content.x, content.bottom - 40, content.width, 40)).copy()
     click(interface, session, (content.x + 12, content.y + 12))     # Reroute: the first tool on the map
     assert session.route_edit is not None
     assert interface.open_dialog is None and interface._dialog_rects == [], "no pop-up"
+    # No box along the bottom of the map: it looks as before (GPS, scale) ...
+    after = screen.subsurface(Rect(content.x, content.bottom - 40, content.width, 40))
+    assert pygame.image.tostring(after, "RGB") == pygame.image.tostring(gps_and_scale, "RGB")
+    # ... and Return and Go are right below Reroute.
+    reroute, buttons = reroute_button(interface), edit_buttons(interface)
+    assert set(buttons) == {"Return", "Go"}
+    assert buttons["Return"].x == reroute.x and buttons["Return"].top == reroute.bottom + 4, "right below"
+    assert buttons["Go"].x > buttons["Return"].right and buttons["Go"].top == buttons["Return"].top
+    # (the map tools that do not fit beside Reroute move along: nothing overlaps)
+    tools = [h.rect for h in interface._hotspots if h.layer == 0 and content.contains(h.rect)]
+    assert not any(a.colliderect(b) for i, a in enumerate(tools) for b in tools[i + 1:])
     target = screen_at(interface, (180.0, 52.0))
     click(interface, session, target)
     point = session.route_edit.points[0]
@@ -108,58 +123,81 @@ def test_reroute_opens_no_popup_and_a_click_places_a_point(screen):
     preview = settings.COLORS["map_preview"]
     middle = screen_at(interface, (240.0, 50.0))
     assert tuple(screen.get_at(middle))[:3] == preview
+    # A click near the bottom of the map places a point too (nothing there now).
+    click(interface, session, (content.x + 60, content.bottom - 12))
+    assert len(session.route_edit.points) == 2
 
 
-def test_go_uses_the_route_undo_and_cancel(screen):
+def test_a_click_on_a_point_takes_it_away_at_once(screen):
     interface, session, car = setup(screen)
     session.start_route_edit()
     interface.draw(session, VideoLink())
-    assert set(bar_buttons(interface)) == {"Go", "Cancel", "Undo"}
+    click(interface, session, screen_at(interface, (130.0, 50.0)))
+    click(interface, session, screen_at(interface, (170.0, 50.0)))
+    click(interface, session, screen_at(interface, (210.0, 50.0)))
+    assert len(session.route_edit.points) == 3
+    click(interface, session, screen_at(interface, (170.0, 50.0)))      # on point 2
+    points = session.route_edit.points
+    assert [round(x) for x, _ in points] == [130, 210], "point 2 is gone; no new point"
+    assert session.route_edit.plan.ok and len(session.route_edit.plan.points) == 2
+    assert session.counts["reroute_remove"] == 1
+    x, y = screen_at(interface, (130.0, 50.0))
+    click(interface, session, (x + 5, y - 4))                            # (anywhere on the dot)
+    assert [round(x) for x, _ in session.route_edit.points] == [210]
+    click(interface, session, screen_at(interface, (210.0, 50.0)))
+    assert session.route_edit.points == [] and session.route_edit.plan is None
+
+
+def test_go_uses_the_route_and_return_leaves(screen):
+    interface, session, car = setup(screen)
+    session.start_route_edit()
+    interface.draw(session, VideoLink())
     click(interface, session, screen_at(interface, (150.0, 50.0)))
-    click(interface, session, screen_at(interface, (200.0, 50.0)))
-    assert len(session.route_edit.points) == 2
-    click(interface, session, bar_buttons(interface)["Undo"].rect.center)
-    assert len(session.route_edit.points) == 1
-    click(interface, session, bar_buttons(interface)["Go"].rect.center)
+    click(interface, session, edit_buttons(interface)["Go"].center)
     session.update(1 / 30.0)
+    interface.draw(session, VideoLink())
     assert session.route_edit is None and len(car.rerouted) == 1
     assert car.rerouted[0][0] == pytest.approx((150.0, 50.0), abs=1.0)
+    assert edit_buttons(interface) == {}, "Return and Go go away with the tool"
     session.start_route_edit()
     interface.draw(session, VideoLink())
     click(interface, session, screen_at(interface, (150.0, 50.0)))
-    click(interface, session, bar_buttons(interface)["Cancel"].rect.center)
+    click(interface, session, edit_buttons(interface)["Return"].center)
     session.update(1 / 30.0)
-    assert session.route_edit is None and len(car.rerouted) == 1, "cancelled: the route stays"
+    assert session.route_edit is None and len(car.rerouted) == 1, "Return: the route stays"
+    assert session.counts["reroute_cancel"] == 1
 
 
-def test_go_waits_for_a_route_and_a_click_on_the_bar_places_no_point(screen):
+def test_go_waits_for_a_route_and_says_why(screen):
     interface, session, car = setup(screen)
     session.start_route_edit()
     interface.draw(session, VideoLink())
-    click(interface, session, bar_buttons(interface)["Go"].rect.center)        # no point yet
+    click(interface, session, edit_buttons(interface)["Go"].center)        # no point yet
     assert session.route_edit is not None and car.rerouted == []
-    content = interface._map_content
-    click(interface, session, (content.x + 30, content.bottom - 12))           # on the bar, beside the buttons
-    assert session.route_edit.points == []
-    click(interface, session, screen_at(interface, (150.0, 20.0)))              # off the road
+    click(interface, session, screen_at(interface, (150.0, 20.0)))          # off the road
     assert not session.route_edit.plan.ok
-    click(interface, session, bar_buttons(interface)["Go"].rect.center)
+    assert any("not on a road" in message.text for message in session.feedback_messages)
+    click(interface, session, edit_buttons(interface)["Go"].center)
     assert session.route_edit is not None and car.rerouted == []
+    click(interface, session, screen_at(interface, (150.0, 20.0)))          # the red point: away
+    assert session.route_edit.points == []
 
 
-def test_dragging_still_moves_the_map_and_esc_cancels(screen):
+def test_dragging_still_moves_the_map_and_esc_leaves(screen):
     interface, session, car = setup(screen)
     session.start_route_edit()
     interface.draw(session, VideoLink())
+    click(interface, session, screen_at(interface, (150.0, 50.0)))
     start = interface.map_center
-    x, y = screen_at(interface, (150.0, 50.0))
+    x, y = screen_at(interface, (150.0, 50.0))                              # a drag that starts on a point
     mouse(pygame.MOUSEBUTTONDOWN, (x, y), button=1)
     interface.handle_events(session)
     mouse(pygame.MOUSEMOTION, (x - 60, y), rel=(-60, 0), buttons=(1, 0, 0))
     interface.handle_events(session)
     mouse(pygame.MOUSEBUTTONUP, (x - 60, y), button=1)
     interface.handle_events(session)
-    assert interface.map_center != start and session.route_edit.points == [], "a drag places no point"
+    assert interface.map_center != start and len(session.route_edit.points) == 1, \
+        "a drag moves the map: it places or takes away no point"
     pygame.event.post(pygame.event.Event(pygame.KEYDOWN, key=pygame.K_ESCAPE, mod=0))
     interface.handle_events(session)
     assert session.route_edit is None

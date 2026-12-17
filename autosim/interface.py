@@ -115,6 +115,8 @@ class OperatorInterface:
         self.map_center: Optional[Tuple[float, float]] = None     # map point at the middle of the panel
         self._map_drag: Optional[Tuple[int, int]] = None           # last mouse position while dragging
         self._map_drag_travel = 0                                   # pixels moved since the press
+        self._route_point_spots: List[Tuple[float, float, float]] = []   # rerouting: x, y, radius of each point drawn
+        self._route_edit_buttons: Dict[str, Rect] = {}                    # rerouting: Return and Go, where drawn
         self._press_position = (0, 0)                               # where the mouse button went down
         self._map_scale = 1.0                                       # pixels per metre, as last drawn
         self._map_content: Optional[Rect] = None                    # the map's drawing area, as last drawn
@@ -246,7 +248,7 @@ class OperatorInterface:
         if self.open_dialog == "call" and session is not None and session.call_partner:
             actions.hang_up(session)                  # closing the call window ends the call
         if session is not None and session.route_edit is not None:
-            session.cancel_route_edit()               # (Esc: no new route)
+            session.cancel_route_edit(by="esc")       # (Esc: no new route)
         self.open_dialog = None
         self.open_notification = None
         self.show_notification_list = False
@@ -508,12 +510,17 @@ class OperatorInterface:
         def end_drag() -> None:
             clicked = self._map_drag is not None and self._map_drag_travel < 6
             if clicked and session.route_edit is not None:
-                # Rerouting: a click (not a drag) puts a point on the road there.
+                # Rerouting: a click (not a drag) on a point takes it away; anywhere else
+                # it puts a point on the road there.
                 press = self._press_position
-                point = (self.map_center[0] + (press[0] - content.centerx) / self._map_scale,
-                         self.map_center[1] + (press[1] - content.centery) / self._map_scale)
-                session.add_route_point(point[0], point[1],
-                                        max(3.0, settings.REROUTE_SNAP_PIXELS / self._map_scale))
+                index = self._route_point_at(press)
+                if index is not None:
+                    session.remove_route_point(index)
+                else:
+                    point = (self.map_center[0] + (press[0] - content.centerx) / self._map_scale,
+                             self.map_center[1] + (press[1] - content.centery) / self._map_scale)
+                    session.add_route_point(point[0], point[1],
+                                            max(3.0, settings.REROUTE_SNAP_PIXELS / self._map_scale))
             elif self._map_drag is not None and self.map_center is not None and not clicked:
                 session.log("map_pan", center_x=round(self.map_center[0], 1), center_y=round(self.map_center[1], 1))
             self._end_map_drag()
@@ -522,9 +529,15 @@ class OperatorInterface:
         # rerouting, a click on it places a point.
         self._hotspots.append(Hotspot(content, start_drag, end_drag, layer=-1))
         edit = session.route_edit
+        if edit is None:
+            self._route_point_spots = []
         if self._map_drag is None:
-            _set_cursor("SYSTEM_CURSOR_CROSSHAIR" if edit is not None and content.collidepoint(self._hover)
-                        else "SYSTEM_CURSOR_ARROW")
+            if edit is None or not content.collidepoint(self._hover):
+                _set_cursor("SYSTEM_CURSOR_ARROW")
+            elif self._route_point_at(self._hover) is not None:
+                _set_cursor("SYSTEM_CURSOR_HAND")            # (a click takes the point away)
+            else:
+                _set_cursor("SYSTEM_CURSOR_CROSSHAIR")
 
         previous_clip = self.screen.get_clip()
         self.screen.set_clip(content)
@@ -570,17 +583,27 @@ class OperatorInterface:
             self.map_center = (state.x, state.y)
             session.log("map_center")
         self._button(center, "Center", "normal", center_on_car, font="small", highlighted=off_map)
-        x, y = content.x + 4, content.y + 4
+        # While rerouting, Return and Go start the row right below them (under Reroute).
+        left, x, y = content.x + 4, content.x + 4, content.y + 4
         button_height = int(self.fonts["small"].get_height() * 1.7)
+        self._route_edit_buttons = {}
+        edit_buttons_placed = edit is None
+        reroute_width = 0
         for action in actions.actions_in_group("map", session.scenario.hidden_buttons):
             width = self.fonts["small"].size(action.label)[0] + 24
-            if x + width > center.x - 6 and x > content.x + 4:      # no room before the map buttons:
-                x, y = content.x + 4, y + button_height + 4           # next row
+            if x + width > center.x - 6 and x > left:                # no room before the map buttons:
+                x, y = left, y + button_height + 4                     # next row
+                if not edit_buttons_placed:
+                    x = self._draw_route_edit_buttons(session, edit, Rect(x, y, reroute_width, button_height))
+                    edit_buttons_placed = True
+                    if x + width > center.x - 6:
+                        x, y = left, y + button_height + 4
             self._action_button(Rect(x, y, width, button_height), action, session, font="small")
+            if action.action_id == "reroute_menu":
+                reroute_width = width
             x += width + 4
-        if edit is not None:                     # (where the GPS and scale are otherwise)
-            self._draw_route_edit_bar(content, session, edit)
-            return
+        if not edit_buttons_placed:
+            self._draw_route_edit_buttons(session, edit, Rect(left, y + button_height + 4, reroute_width, button_height))
         gps = "{:.{d}f}°, {:.{d}f}°".format(state.latitude, state.longitude, d=settings.GPS_DECIMALS)
         gps_surface = self._text(gps, "small", C["text"])
         box = Rect(content.x + 4, content.bottom - gps_surface.get_height() - 8, gps_surface.get_width() + 10,
@@ -600,46 +623,35 @@ class OperatorInterface:
             pygame.draw.circle(self.screen, C["map_preview"], (int(end_x), int(end_y)), 7, 2)
         shown = plan.points if plan is not None and plan.ok and len(plan.points) == len(edit.points) else edit.points
         refused = plan is not None and not plan.ok
+        radius = max(8, self.fonts["small"].get_height() // 2 + 2)
+        self._route_point_spots = [to_screen(point) + (radius,) for point in shown]
         for number, point in enumerate(shown, 1):
             x, y = to_screen(point)
             color = C["map_hazard"] if refused and number == len(shown) else C["map_preview"]
-            radius = max(8, self.fonts["small"].get_height() // 2 + 2)
             pygame.draw.circle(self.screen, color, (int(x), int(y)), radius)
             pygame.draw.circle(self.screen, (255, 255, 255), (int(x), int(y)), radius, 2)
             self._blit_text(str(number), "small", C["text_on_color"], (x, y), anchor="center")
 
-    def _draw_route_edit_bar(self, content: Rect, session: ScenarioSession, edit: Any) -> None:
-        """Along the bottom of the map while rerouting: what to do / the route it would be,
-        and Go (use it), Undo (the last point), Cancel (keep the route as it is)."""
-        pad = 6
-        line = self.fonts["small"].get_height() + 2
-        button_height = int(self.fonts["small"].get_height() * 1.7)
+    def _draw_route_edit_buttons(self, session: ScenarioSession, edit: Any, slot: Rect) -> int:
+        """While rerouting, right below Reroute (``slot``: there, as wide as Reroute):
+        Return (leave it, the route stays as it was) and Go (the car takes the route
+        through the points; only once there is one).  Returns the x after them."""
+        back = Rect(slot.x, slot.y, max(self.fonts["small"].size("Return")[0] + 24, slot.width), slot.height)
+        self._button(back, "Return", "normal", session.cancel_route_edit, font="small")
         plan = edit.plan
-        if not edit.points:
-            message, color = "Click a road on the map to go by way of it (one point is enough).", C["text"]
-        elif plan is None:
-            message, color = "Planning the route ...", C["text_dim"]
-        else:
-            message = plan.message + ("  Press Go." if plan.ok else "")
-            color = C["text"] if plan.ok else C["text_warning"]
-        lines = self._wrap(message, "small", content.width - 8 - 2 * pad)[:2]
-        bar = Rect(content.x + 4, 0, content.width - 8, len(lines) * line + button_height + 3 * pad)
-        bar.bottom = content.bottom - 4
-        surface = pygame.Surface(bar.size, pygame.SRCALPHA)
-        pygame.draw.rect(surface, C["panel"] + (235,), surface.get_rect(), border_radius=settings.CORNER_RADIUS)
-        self.screen.blit(surface, bar.topleft)
-        pygame.draw.rect(self.screen, C["panel_border"], bar, 1, border_radius=settings.CORNER_RADIUS)
-        for index, text in enumerate(lines):
-            self._blit_text(text, "small", color, (bar.x + pad, bar.y + pad + index * line))
-        right, y = bar.right - pad, bar.bottom - pad - button_height
-        for label, style, press, enabled in (("Go", "primary", session.confirm_route_edit, bool(plan and plan.ok)),
-                                             ("Cancel", "normal", session.cancel_route_edit, True),
-                                             ("Undo", "normal", session.undo_route_point, bool(edit.points))):
-            width = self.fonts["small"].size(label)[0] + 30
-            button = Rect(right - width, y, width, button_height)
-            self._button(button, label, style, press, font="small", enabled=enabled)
-            right = button.x - 6
-        self._hotspots.append(Hotspot(bar, lambda: None))      # (a click on the bar places no point)
+        go = Rect(back.right + 4, slot.y, self.fonts["small"].size("Go")[0] + 30, slot.height)
+        self._button(go, "Go", "primary", session.confirm_route_edit, font="small", enabled=bool(plan and plan.ok))
+        self._route_edit_buttons = {"Return": back, "Go": go}
+        return go.right + 4
+
+    def _route_point_at(self, position: Tuple[int, int]) -> Optional[int]:
+        """Rerouting: the point (its index, in the order clicked) drawn under the mouse, if
+        any; the last one drawn on top wins."""
+        for index in range(len(self._route_point_spots) - 1, -1, -1):
+            x, y, radius = self._route_point_spots[index]
+            if math.hypot(position[0] - x, position[1] - y) <= radius + 3:
+                return index
+        return None
 
     def _pan_map(self, position: Tuple[int, int]) -> None:
         """Dragging the map: the map point under the mouse stays under it."""

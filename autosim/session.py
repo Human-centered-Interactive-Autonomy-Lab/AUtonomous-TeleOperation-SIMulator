@@ -332,26 +332,37 @@ class ScenarioSession:
         if edit is None:
             return
         if len(edit.points) >= settings.REROUTE_MAX_POINTS:
-            self.feedback("At most {} points: press Go, or Undo.".format(settings.REROUTE_MAX_POINTS))
+            self.feedback("At most {} points: press Go, or click a point to remove it.".format(
+                settings.REROUTE_MAX_POINTS))
             return
         edit.points.append((x, y))
         edit.snap_m = snap_m
         self.record_action("reroute_point", number=len(edit.points), x=round(x, 1), y=round(y, 1))
         self._plan_route_edit()
+        self._explain_refused_route()
 
-    def undo_route_point(self) -> None:
+    def remove_route_point(self, index: int) -> None:
+        """A click on a point takes it away at once (the ones after it move up)."""
         edit = self.route_edit
-        if edit is None or not edit.points:
+        if edit is None or not 0 <= index < len(edit.points):
             return
-        edit.points.pop()
-        self.record_action("reroute_undo", points=len(edit.points))
+        x, y = edit.points.pop(index)
+        self.record_action("reroute_remove", number=index + 1, x=round(x, 1), y=round(y, 1),
+                           points=len(edit.points))
         self._plan_route_edit()
+        self._explain_refused_route()
 
-    def cancel_route_edit(self) -> None:
-        """The route stays as it was."""
+    def cancel_route_edit(self, by: str = "return") -> None:
+        """Leave rerouting without a new route: the route stays as it was."""
         if self.route_edit is not None:
-            self.record_action("reroute_cancel", points=len(self.route_edit.points))
+            self.record_action("reroute_cancel", points=len(self.route_edit.points), by=by)
             self.route_edit = None
+
+    def _explain_refused_route(self) -> None:
+        """No route through the points (the last one is red, Go waits): say why, briefly."""
+        plan = self.route_edit.plan if self.route_edit is not None else None
+        if plan is not None and not plan.ok and plan.message:
+            self.feedback(plan.message)
 
     def confirm_route_edit(self) -> bool:
         """Go: the car takes the route through the points (planned again from where it is

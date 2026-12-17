@@ -50,9 +50,11 @@ Traffic rules in AV mode log `av_waiting` when a rule holds the car and
 a parked car) `obstacle` (braking for something solid right ahead that is not a vehicle), `turning around`
 or `gap to turn around` (a reroute's three-point turn, waiting for traffic to pass).
 Rerouting on the map logs operator actions `reroute_menu` (Reroute pressed),
-`reroute_point` (`number`, `x`, `y`: a click on the map), `reroute_undo`,
-`reroute_cancel` and, on Go, `reroute` with `via` (the points, in order),
-`length_m` (the route's length to the trip's end) and `turn_around`; if no route
+`reroute_point` (`number`, `x`, `y`: a click on the map), `reroute_remove`
+(`number`, `x`, `y`, `points` left: a click on a point), `reroute_cancel` (`points`,
+`by`: `return`, `esc` or `reroute`: left without a new route) and, on Go,
+`reroute` with `via` (the points, in order), `length_m` (the route's length to
+the trip's end) and `turn_around`; if no route
 through the points exists any more when the command reaches the car,
 `reroute_failed`.
 `cross traffic` means the AV is giving way to a vehicle whose path it would cross at

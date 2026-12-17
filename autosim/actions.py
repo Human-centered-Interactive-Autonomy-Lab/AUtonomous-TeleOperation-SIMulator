@@ -200,12 +200,12 @@ def _report_hazard(session) -> None:
 
 def _reroute(session) -> None:
     """Reroute: click roads on the map to go by way of them (one point is enough), then Go
-    (on the map).  Pressed again: no new route."""
+    (under Reroute, beside Return).  Pressed again: no new route, like Return."""
     if session.route_edit is None:
         session.record_action("reroute_menu")
         session.start_route_edit()
     else:
-        session.cancel_route_edit()
+        session.cancel_route_edit(by="reroute")
 
 
 def _detailed_status(session) -> str:
